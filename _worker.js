@@ -288,7 +288,7 @@ async function handleGemini(request, env) {
     // thinkingConfig does NOT transfer to 3.8-flash (400
     // INVALID_ARGUMENT: MINIMAL unsupported there), so the model and
     // the shape change together — never one without the other.
-    const GEMINI_MODEL = "gemini-3.5-flash";
+    const GEMINI_MODEL = "gemini-3.8-flash";
     // 28 s deadline: Google's successful replies took 5–23 s live;
     // 28 s sits inside the ~30 s practical browser/proxy ceiling (the
     // v6 router draft's verified reasoning). Without a timeout the
@@ -298,6 +298,8 @@ async function handleGemini(request, env) {
 
     let response;
     let responseText;
+    const startedAt = Date.now();
+
     try {
       response = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
@@ -327,9 +329,22 @@ async function handleGemini(request, env) {
       // text() fallback is unsafe — a failed parse could leave
       // response.text() failing too.
       responseText = await response.text();
+
+      console.info("Gemini upstream response:", JSON.stringify({
+        model: GEMINI_MODEL,
+        status: response.status,
+        ok: response.ok,
+        elapsedMs: Date.now() - startedAt
+      }));
+
     } catch (fetchError) {
-      // Timeout (abort) or network failure — temporary by nature.
-      console.error("Gemini request failed:", fetchError.name, fetchError.message);
+      console.error("Gemini upstream fetch failure:", JSON.stringify({
+        model: GEMINI_MODEL,
+        errorName: fetchError?.name ?? "Unknown",
+        errorMessage: fetchError?.message ?? "No message",
+        elapsedMs: Date.now() - startedAt
+      }));
+
       return respond(502, {
         error: "Gemini is temporarily unavailable. Please try again in a few minutes."
       });
