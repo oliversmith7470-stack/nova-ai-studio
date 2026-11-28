@@ -314,10 +314,7 @@ async function handleGemini(request, env) {
               parts: [{ text: prompt }]
             }],
             generationConfig: {
-              maxOutputTokens: 1500,
-              thinkingConfig: {
-                thinkingLevel: "MINIMAL"
-              }
+              maxOutputTokens: 1500
             }
           }),
           signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS)
