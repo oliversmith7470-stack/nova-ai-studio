@@ -1082,6 +1082,11 @@ test('T-V14: admission arithmetic — required 14.14 GiB (15.19 GB at the design
 // -- T-V15: per-client credentials -------------------------------------------
 
 test('T-V15: a NEXORA-signed request claiming origin=worker is refused; a Worker-signed request never reaches the NEXORA path', async (t) => {
+  // The harness binds the default port 8788 (the live API holds it) —
+  // bind an ephemeral port instead (the suite's known EADDRINUSE trap).
+  const prevPort = process.env.NOVA_API_PORT;
+  process.env.NOVA_API_PORT = '0';
+  t.after(() => { if (prevPort === undefined) delete process.env.NOVA_API_PORT; else process.env.NOVA_API_PORT = prevPort; });
   const { api, keyframeHashes, cleanup } = await nexoraApi(t);
   try {
     const { port } = await api.start();
@@ -1097,13 +1102,56 @@ test('T-V15: a NEXORA-signed request claiming origin=worker is refused; a Worker
     assert.match(r.json.message, /origin must be nexora/);
     assert.equal(managerJobFor(api, jobId), null);
     assert.equal(api.nexoraLedger.snapshot().reservedX, 0);
-    // Worker auth, NEXORA-origin body: the Worker path checks the jobId
-    // FORM before any D1 read — `nexora:<uuid>` is outside the Worker's
-    // namespace, so it is 400 invalid-job-id (v13 §3 D-2.3), never a
-    // 404 and never a D1 read for an id that cannot have a record. The
-    // request never reaches submitNexora. The millisecond process-start
-    // rule rejects a timestamp from the process-start second itself,
-    // so sign in the next second.
+    // Worker auth, NEXORA-origin body: under the pull model (M2) the
+    // Worker branch of /internal/submit is disabled — the Worker
+    // enqueues in D1 and the VM poller claims — so the request is
+    // refused 503 pull-model before it ever reaches the jobId FORM
+    // check. The old 400 invalid-job-id path (v13 §3 D-2.3) is covered
+    // by the M7 rollback variant below, with
+    // NOVA_ENABLE_INTERNAL_SUBMIT=true. The request never reaches
+    // submitNexora. The millisecond process-start rule rejects a
+    // timestamp from the process-start second itself, so sign in the
+    // next second.
+    const waitMs = (Math.floor(processStartMs() / 1000) + 1) * 1000 - Date.now();
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs + 5));
+    const jobId2 = `nexora:${randomUUID()}`;
+    const body2 = nexoraSubmitBody(jobId2, att.attestation_id, keyframeHashes);
+    const bodyText2 = submitBodyText(body2);
+    const wheaders = signApiCall('test-secret', TEST_SIGNING_SECRET, 'POST', '/internal/submit', bodyText2);
+    const r2 = await httpJson(port, 'POST', '/internal/submit', { bodyText: bodyText2, headers: wheaders });
+    assert.equal(r2.status, 503);
+    assert.equal(r2.json.error, 'pull-model');
+    assert.equal(managerJobFor(api, jobId2), null);
+    assert.equal(api.nexoraLedger.snapshot().reservedX, 0);
+  } finally {
+    await cleanup();
+  }
+});
+
+// T-V15 (M7 rollback): with NOVA_ENABLE_INTERNAL_SUBMIT=true the
+// Worker branch is re-enabled, so the old validation path is still
+// covered — a Worker-signed request with a NEXORA jobId is 400
+// invalid-job-id (v13 §3 D-2.3): the Worker path checks the jobId
+// FORM before any D1 read — `nexora:<uuid>` is outside the Worker's
+// namespace, so it is never a 404 and never a D1 read for an id that
+// cannot have a record.
+test('T-V15 (M7 rollback): with NOVA_ENABLE_INTERNAL_SUBMIT=true, a Worker-signed request with a NEXORA jobId is 400 invalid-job-id', async (t) => {
+  // The harness binds the default port 8788 (the live API holds it) —
+  // bind an ephemeral port instead (the suite's known EADDRINUSE trap).
+  const prevPort = process.env.NOVA_API_PORT;
+  process.env.NOVA_API_PORT = '0';
+  const prevFlag = process.env.NOVA_ENABLE_INTERNAL_SUBMIT;
+  process.env.NOVA_ENABLE_INTERNAL_SUBMIT = 'true';
+  t.after(() => {
+    if (prevPort === undefined) delete process.env.NOVA_API_PORT; else process.env.NOVA_API_PORT = prevPort;
+    if (prevFlag === undefined) delete process.env.NOVA_ENABLE_INTERNAL_SUBMIT; else process.env.NOVA_ENABLE_INTERNAL_SUBMIT = prevFlag;
+  });
+  const { api, keyframeHashes, cleanup } = await nexoraApi(t);
+  try {
+    const { port } = await api.start();
+    const att = attestInProcess(api);
+    // The millisecond process-start rule rejects a timestamp from the
+    // process-start second itself, so sign in the next second.
     const waitMs = (Math.floor(processStartMs() / 1000) + 1) * 1000 - Date.now();
     if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs + 5));
     const jobId2 = `nexora:${randomUUID()}`;
