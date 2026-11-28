@@ -33,6 +33,7 @@ case "$1 $2" in
     case "$STUB_MODE" in
       "status-error") echo "KernelWorkerStatus.ERROR" ;;
       "status-garbage") echo "something entirely unparseable" ;;
+      "status-not-found") echo "404: kernel not found" >&2; exit 1 ;;
       *) echo "KernelWorkerStatus.COMPLETE" ;;
     esac
     exit 0
@@ -147,4 +148,32 @@ test('a missing kaggle binary is a configuration error, never a success', async 
   const env = { ...FAKE_ENV, PATH: dir }; // an empty PATH dir: no kaggle
   const transport = makeTransport(env);
   await assert.rejects(() => transport.push('/tmp/some-package'), /kaggle CLI failed/);
+});
+
+// -- exists() (M2: the poller's resume idempotency key) --------------------
+// exists() answers "does this kernel already exist on Kaggle" so the
+// poller resumes a crashed claim instead of pushing a second kernel.
+// A 404 / not-found CLI failure is false; any other failure rethrows
+// (a transient error must never be read as "does not exist" — that
+// would push a duplicate kernel).
+
+test('exists: a known kernel state is true; a 404 is false; garbage rethrows', async (t) => {
+  const okStub = await makeStub(t);
+  assert.equal(await makeTransport(okStub.env).exists('test-owner/nova-gpu-cloud-nova-job-stub'), true);
+
+  const nfStub = await makeStub(t, 'status-not-found');
+  assert.equal(await makeTransport(nfStub.env).exists('test-owner/nova-gpu-cloud-nova-job-missing'), false);
+
+  const garbageStub = await makeStub(t, 'status-garbage');
+  await assert.rejects(
+    () => makeTransport(garbageStub.env).exists('test-owner/nova-gpu-cloud-nova-job-stub'),
+    /unparseable|status/,
+  );
+});
+
+test('exists requires a kernel id', async (t) => {
+  const { env } = await makeStub(t);
+  const transport = makeTransport(env);
+  await assert.rejects(() => transport.exists(''), /requires a kernel id/);
+  await assert.rejects(() => transport.exists(null), /requires a kernel id/);
 });

@@ -1,40 +1,34 @@
-// Worker-side owner-token gate + audience + activation preflight,
-// through the ACTUAL Worker boundary (Miniflare + a real production API
-// server). No mocks of the Worker or the API: the request goes through
-// dispatchFetch to the real _worker.js, which calls the real API over
-// HTTP, which dispatches to the real LTX executor (no transport, no
-// Kaggle call, no spend — the executor builds the package locally and
-// waits for a fileReport that never comes).
+// Worker-side owner-token gate + audience + activation, through the
+// ACTUAL Worker boundary (Miniflare + a real production API server).
+// Pull model (design v1, 28 Nov 2026): the Worker never calls the API —
+// a personal job is enqueued in D1 (pull_queue) for the VM poller, and
+// the API server booted here is harness scaffolding only (it proves the
+// repo's API still boots; no Worker request reaches it).
 //
 // What is proven here:
-//   - a personal job reaches the personal executor (202, D1 job carries
-//     the Worker-asserted ownerTokenId and the explicitly selected
-//     purpose, the API journal carries the server-generated SIGNED
-//     attestation — never an incoming boolean — and the LTX package
-//     is built);
+//   - a personal job is queued in pull_queue (200, needs_permit false,
+//     queue_position 1) and the D1 job carries the Worker-asserted
+//     ownerTokenId and the explicitly selected purpose;
 //   - missing / wrong / revoked owner tokens are 401 and create NO job;
 //   - a personal request without an explicitly selected purpose is 400
 //     (no default purpose) and creates NO job;
 //   - a public request cannot become personal (a valid owner token does
-//     not upgrade it; an ownerTokenId field is rejected as unknown);
+//     not upgrade it; an ownerTokenId field is rejected as unknown) —
+//     public is 503, no job;
 //   - an unknown audience fails closed (400);
-//   - failed API authentication never creates a job (401, no journal
-//     entry, no manager job);
-//   - the kill-switch blocks the personal path (503, no job);
-//   - the personal flag off blocks the personal path (503, no job);
-//   - the capacity preflight is verified through the Worker boundary
-//     (tampered / stale / wrong-nonce / wrong-audience / inconsistent
-//     responses are 503 with no submit attempt and no job; a good
-//     response lets the submit be attempted);
-//   - an unreachable API is 503 with no job.
+//   - with no licence mirror, a personal request is 403
+//     licence-undetermined and creates NO job;
+//   - with the personal flag off, a personal request is admitted as
+//     queued with needs_permit: true (it waits for a permit — the
+//     poller only dispatches it when the VM-side
+//     commissioningAuthorised() predicate passes).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { describe, before, after } from 'node:test';
 import path from 'node:path';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import fs from 'node:fs';
-import http from 'node:http';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -49,10 +43,6 @@ import { stubKaggleTransport } from '../src/api-server/test/support.mjs';
 import { HttpD1Client } from '../src/api-server/d1-client.js';
 import { createStorage } from '../src/storage/index.js';
 import { CHECKPOINT_SHA256 } from '../src/phase6/resource-profiles.js';
-import { verifyWorkerAuth } from '../src/api-server/auth.js';
-import { ApiStateStore } from '../src/api-server/state-store.js';
-import { SqliteNonceStore } from '../src/api-server/nonce-store.js';
-import { signCapacityResponse } from '../src/api-server/activation.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SITE = 'http://test.invalid';
@@ -91,17 +81,6 @@ async function callWorker(mf, method, urlPath, { body, headers = {} } = {}) {
   return { status: res.status, headers: res.headers, text, json };
 }
 
-async function waitFor(fn, { timeoutMs = 15000, intervalMs = 100, label = 'condition' } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  let last;
-  for (;;) {
-    last = await fn();
-    if (last) return last;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-}
-
 function writeActivationConf(dir, personalFlag) {
   const p = path.join(dir, 'activation.conf');
   fs.writeFileSync(p, `NOVA_PUBLIC_PRODUCTION_ACTIVATED=false\nNOVA_PERSONAL_PRODUCTION_ACTIVATED=${personalFlag}\n`, 'utf8');
@@ -123,10 +102,35 @@ function seedHeartbeat(dir) {
   }));
 }
 
+// Pull model: the Worker-side licence mirror (design v1 §7.2). The
+// Worker refuses to enqueue without a mirrored determination for the
+// pinned checkpoint, so every boot that expects generation to be
+// admitted seeds one. The licence_text_sha256 here is a test value —
+// the mirror only gates on the checkpoint match, not on the text hash.
+async function seedLicenceMirror(db) {
+  await db
+    .prepare(
+      `INSERT INTO licence_mirror
+         (determination_id, kind, licence_text_sha256, checkpoint_sha256,
+          determined_at, evidence_ref, recorded_at, recorded_by)
+       VALUES (?, 'owner-determination', ?, ?, ?, 'test-evidence', ?, 'test-operator')`
+    )
+    .bind(
+      `lic-test-${randomUUID()}`,
+      'a'.repeat(64),
+      CHECKPOINT_SHA256,
+      new Date().toISOString(),
+      Date.now()
+    )
+    .run();
+}
+
 // Boot a real production API server + a real Miniflare Worker, sharing
 // one D1 (the API's HttpD1Client routes through mf.dispatchFetch).
-// apiOriginOverride replaces the API origin (stub / dead-port boots).
-async function bootProduction({ personalFlag = true, apiOriginOverride = null } = {}) {
+// Pull model: the Worker never calls the API — the API server is
+// harness scaffolding only. licenceMirror: false boots a Worker whose
+// licence mirror is empty (the 403 licence-undetermined test).
+async function bootProduction({ personalFlag = true, licenceMirror = true } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 'nova-worker-gate-'));
   const confPath = writeActivationConf(dir, personalFlag);
   const storeRoot = path.join(dir, 'store');
@@ -193,7 +197,6 @@ async function bootProduction({ personalFlag = true, apiOriginOverride = null } 
     evidenceRef: 'test-evidence',
     determinedBy: 'test-operator',
   });
-  const apiOrigin = apiOriginOverride ?? `http://localhost:${apiPort}`;
   let mf;
   let db;
   try {
@@ -212,11 +215,15 @@ async function bootProduction({ personalFlag = true, apiOriginOverride = null } 
         NOVA_OWNER_TOKEN: TEST_OWNER_TOKEN,
         NOVA_OWNER_TOKEN_ID: TEST_OWNER_TOKEN_ID,
         NOVA_IP_HASH_SALT: TEST_SALT,
-        NOVA_API_ORIGIN: apiOrigin,
+        // Pull model: Worker-side activation flags (set at deploy, M4,
+        // to match the API host's activation.conf at cutover).
+        NOVA_PERSONAL_PRODUCTION_ACTIVATED: personalFlag ? 'true' : 'false',
+        NOVA_PUBLIC_PRODUCTION_ACTIVATED: 'false',
       },
     });
     const d1 = await mf.getD1Database('NOVA_DB');
     await applySchema(d1);
+    if (licenceMirror) await seedLicenceMirror(d1);
     db = d1;
   } catch (err) {
     // A failed boot must not leak the listening API server or the temp
@@ -277,14 +284,17 @@ describe('worker owner-token gate + personal path (production, flag on)', () => 
   before(async () => { ctx = await bootProduction({ personalFlag: true }); });
   after(async () => { if (ctx) await ctx.cleanup(); });
 
-  test('personal + valid owner token: 202, job reaches the personal executor', async () => {
+  test('personal + valid owner token: 200, job is queued in pull_queue', async () => {
     const jobId = `nova-job-${randomUUID()}`;
     const res = await callWorker(ctx.mf, 'POST', '/api/generate', {
       body: genBody(jobId),
       headers: genHeaders(),
     });
-    assert.equal(res.status, 202, `generate: HTTP ${res.status} ${res.text.slice(0, 300)}`);
-    assert.equal(res.json.dispatchState, 'slot-claimed');
+    assert.equal(res.status, 200, `generate: HTTP ${res.status} ${res.text.slice(0, 300)}`);
+    assert.equal(res.json.status, 'queued');
+    assert.equal(res.json.needs_permit, false);
+    assert.equal(res.json.queue_position, 1);
+    assert.equal(res.json.poll_url, `/api/status?jobId=${jobId}`);
     // The D1 job record carries the Worker-asserted identity — never a
     // request field (the request carried no ownerTokenId at all) — and
     // the owner's explicitly selected purpose (no default). The audit
@@ -299,52 +309,21 @@ describe('worker owner-token gate + personal path (production, flag on)', () => 
     assert.equal(job.ownerDeliberateActVerified, true);
     assert.equal(job.nonCommercialAttested, undefined);
     assert.equal(job.nonCommercialPurpose, 'proof');
-    // The API journal entry carries the SERVER-GENERATED signed
-    // attestation (never an incoming boolean).
-    const entry = ctx.api.dispatch.journalEntry(`${jobId}:scene-0:attempt-1`);
-    assert.ok(entry, 'journal entry exists');
-    assert.equal(entry.audience, 'personal');
-    assert.equal(entry.nonCommercialAttested, undefined);
-    assert.equal(entry.nonCommercialPurpose, 'proof');
-    assert.equal(entry.ownerTokenId, TEST_OWNER_TOKEN_ID);
-    const attestation = entry.personalAttestation;
-    assert.ok(attestation, 'signed attestation exists on the journal entry');
-    assert.equal(attestation.version, 1);
-    assert.equal(attestation.audience, 'personal');
-    assert.equal(attestation.purpose, 'proof');
-    assert.equal(attestation.jobId, jobId);
-    assert.equal(attestation.ownerTokenId, TEST_OWNER_TOKEN_ID);
-    assert.equal(attestation.nonCommercial, true);
-    assert.match(attestation.signature, /^[0-9a-f]{64}$/);
-    // The attestation verifies under the API host's signing secret.
-    const { verifyPersonalAttestation } = await import('../src/api-server/attestation.js');
-    assert.equal(verifyPersonalAttestation(attestation, {
-      ownerTokenId: TEST_OWNER_TOKEN_ID,
-      purpose: ['test', 'proof', 'benchmark', 'experiment', 'own-non-monetised-film'],
-      recordedPurpose: 'proof',
-      jobId,
-    }, [TEST_SIGNING_SECRET]), true);
-    // The personal executor built the real LTX package (no transport,
-    // no push — the package is built locally and the job waits for a
-    // fileReport that never comes). The package dir is keyed by the
-    // manager job id, so it is discovered by listing the packages dir.
-    const packagesRoot = path.join(ctx.dir, 'packages');
-    const pkgDir = await waitFor(async () => {
-      try {
-        const entries = fs.readdirSync(packagesRoot);
-        if (entries.length === 0) return null;
-        const dir = path.join(packagesRoot, entries[0]);
-        const meta = JSON.parse(await readFile(path.join(dir, 'kernel-metadata.json'), 'utf8'));
-        return meta.model_sources ? dir : null;
-      } catch { return null; }
-    }, { label: 'LTX package' });
-    const meta = JSON.parse(await readFile(path.join(pkgDir, 'kernel-metadata.json'), 'utf8'));
-    assert.ok(meta.model_sources.includes('marcelolmesilva/ltxv-2b-0.9.8-distilled.safetensors/pytorch/default/1'));
-    assert.ok(meta.model_sources.includes('sanderland/flux.1-schnell/pytorch/hf/1'));
-    assert.equal(meta.machine_shape, 'NvidiaTeslaT4');
-    const notebook = JSON.parse(await readFile(path.join(pkgDir, 'notebook.ipynb'), 'utf8'));
-    const text = notebook.cells.map((c) => c.source.join('')).join('\n');
-    assert.ok(text.includes('LTXConditionPipeline.from_single_file'));
+    assert.equal(job.needsPermit, false);
+    // The pull_queue row IS the dispatch: queued, personal, carrying
+    // the job's canonical hash. The API never sees this job — no
+    // journal entry, no manager job, no LTX package is built here;
+    // the VM poller claims the row and renders it.
+    const queueRow = await ctx.db
+      .prepare('SELECT state, canonical_hash, audience, attempts FROM pull_queue WHERE job_id = ?')
+      .bind(jobId)
+      .first();
+    assert.ok(queueRow, 'pull_queue row exists');
+    assert.equal(queueRow.state, 'queued');
+    assert.equal(queueRow.audience, 'personal');
+    assert.equal(queueRow.canonical_hash, job.requestIdentityHash);
+    assert.equal(queueRow.attempts, 0);
+    assert.equal(ctx.api.dispatch.journalEntry(`${jobId}:scene-0:attempt-1`), null);
   });
 
   test('personal + missing owner token: 401, no job record', async () => {
@@ -436,34 +415,31 @@ describe('worker owner-token gate + personal path (production, flag on)', () => 
     assert.equal(await jobRow(ctx.db, jobId), null);
   });
 
-  test('failed API auth never creates a job (unauthenticated submit is 401, no journal entry)', async () => {
-    const jobId = `nova-job-${randomUUID()}`;
-    const res = await fetch(`http://localhost:${ctx.apiPort}/internal/submit`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jobId }),
-    });
-    assert.equal(res.status, 401);
-    assert.equal(ctx.api.dispatch.journalEntry(`${jobId}:scene-0:attempt-1`), null);
-    const jobs = ctx.api.manager.store.state.jobs ?? {};
-    assert.equal(Object.values(jobs).some((j) => j.params?.jobId === jobId), false);
-  });
+});
 
-  test('kill-switch engaged: personal + valid token is 503, no job record', async () => {
-    const { engageKillSwitch, disengageKillSwitch } = await import('../src/kill-switch.js');
-    engageKillSwitch(ctx.api.manager.store.state, 'test', Date.now());
-    try {
-      const jobId = `nova-job-${randomUUID()}`;
-      const res = await callWorker(ctx.mf, 'POST', '/api/generate', {
-        body: genBody(jobId),
-        headers: genHeaders(),
-      });
-      assert.equal(res.status, 503);
-      assert.equal(res.json.error, 'capacity_unavailable');
-      assert.equal(await jobRow(ctx.db, jobId), null);
-    } finally {
-      disengageKillSwitch(ctx.api.manager.store.state, 'test', Date.now());
-    }
+// Pull model (design v1 §7.2): without a mirrored licence determination
+// for the pinned checkpoint, the Worker refuses to enqueue — the job
+// would wait forever for a dispatch the VM-side licence check would
+// refuse. 403 licence-undetermined, NO job record, NO queue row.
+describe('personal path with no licence mirror', () => {
+  let ctx;
+  before(async () => { ctx = await bootProduction({ personalFlag: true, licenceMirror: false }); });
+  after(async () => { if (ctx) await ctx.cleanup(); });
+
+  test('personal + valid token + no mirror: 403 licence-undetermined, no job record', async () => {
+    const jobId = `nova-job-${randomUUID()}`;
+    const res = await callWorker(ctx.mf, 'POST', '/api/generate', {
+      body: genBody(jobId),
+      headers: genHeaders(),
+    });
+    assert.equal(res.status, 403);
+    assert.equal(res.json.error, 'licence-undetermined');
+    assert.equal(await jobRow(ctx.db, jobId), null);
+    const queueRow = await ctx.db
+      .prepare('SELECT state FROM pull_queue WHERE job_id = ?')
+      .bind(jobId)
+      .first();
+    assert.equal(queueRow, null);
   });
 });
 
@@ -493,7 +469,7 @@ describe('Worker jobId uniqueness: same jobId, different request is 409', () => 
       body: genBody(jobId),
       headers,
     });
-    assert.equal(first.status, 202, `first generate: HTTP ${first.status} ${first.text.slice(0, 300)}`);
+    assert.equal(first.status, 200, `first generate: HTTP ${first.status} ${first.text.slice(0, 300)}`);
     const second = await callWorker(ctx.mf, 'POST', '/api/generate', {
       body: genBody(jobId, { prompt: 'A completely different dragon prompt' }),
       headers,
@@ -502,28 +478,16 @@ describe('Worker jobId uniqueness: same jobId, different request is 409', () => 
     assert.equal(second.json.error, 'conflict');
     assert.match(second.json.message, /jobId already used with a different request/);
     // The D1 record is still the FIRST job — the second request changed
-    // nothing, and no second manager job or attestation exists for it.
+    // nothing, and no second queue row exists for it.
     const job = await jobRow(ctx.db, jobId);
     assert.ok(job, 'D1 job record exists');
     assert.equal(job.prompt, 'A dragon rests on a misty mountain ridge at dawn');
-    const entry = ctx.api.dispatch.journalEntry(`${jobId}:scene-0:attempt-1`);
-    assert.ok(entry, 'journal entry exists');
-    assert.equal(entry.personalAttestation.jobId, jobId);
-    assert.equal(entry.personalAttestation.purpose, 'proof');
-    const jobs = ctx.api.manager.store.state.jobs ?? {};
-    assert.equal(
-      Object.values(jobs).filter((j) => j.params?.jobId === jobId).length, 1,
-      'exactly one manager job exists for the jobId',
-    );
-    // Let this job's LTX package finish building before the suite
-    // moves on, so disposal never races an in-flight executor build
-    // (same pattern as the first test in the main describe).
-    const packagesRoot = path.join(ctx.dir, 'packages');
-    await waitFor(async () => {
-      try {
-        return fs.readdirSync(packagesRoot).length >= 1 ? true : null;
-      } catch { return null; }
-    }, { timeoutMs: 60000, label: 'LTX package' });
+    const queueRows = await ctx.db
+      .prepare('SELECT state FROM pull_queue WHERE job_id = ?')
+      .bind(jobId)
+      .all();
+    assert.equal((queueRows.results || []).length, 1, 'exactly one pull_queue row exists for the jobId');
+    assert.equal(queueRows.results[0].state, 'queued');
   });
 });
 
@@ -532,175 +496,30 @@ describe('personal path with the personal flag off', () => {
   before(async () => { ctx = await bootProduction({ personalFlag: false }); });
   after(async () => { if (ctx) await ctx.cleanup(); });
 
-  test('personal + valid token + flag off: 503, no job record', async () => {
+  // Pull model (design v1 §3.1 step 6): a flag-off personal request is
+  // admitted as queued with needs_permit: true — it waits for a permit
+  // (the poller only dispatches it when the VM-side
+  // commissioningAuthorised() predicate passes). It is NOT refused:
+  // the flag gates dispatch, not admission.
+  test('personal + valid token + flag off: 200, job queued with needs_permit: true', async () => {
     const jobId = `nova-job-${randomUUID()}`;
     const res = await callWorker(ctx.mf, 'POST', '/api/generate', {
       body: genBody(jobId),
       headers: genHeaders(),
     });
-    assert.equal(res.status, 503);
-    assert.equal(res.json.error, 'capacity_unavailable');
-    assert.equal(await jobRow(ctx.db, jobId), null);
+    assert.equal(res.status, 200, `generate: HTTP ${res.status} ${res.text.slice(0, 300)}`);
+    assert.equal(res.json.status, 'queued');
+    assert.equal(res.json.needs_permit, true);
+    const job = await jobRow(ctx.db, jobId);
+    assert.ok(job, 'D1 job record exists');
+    assert.equal(job.needsPermit, true);
+    const queueRow = await ctx.db
+      .prepare('SELECT state, audience FROM pull_queue WHERE job_id = ?')
+      .bind(jobId)
+      .first();
+    assert.ok(queueRow, 'pull_queue row exists');
+    assert.equal(queueRow.state, 'queued');
+    assert.equal(queueRow.audience, 'personal');
   });
 });
 
-// -- Capacity preflight against a stub API ---------------------------------
-// The stub is a stand-in API process: it verifies the Worker's request
-// auth with the REAL verifyWorkerAuth (two-secret + SQLite nonce store),
-// then answers /internal/capacity with a signed response whose shape is
-// driven by `stubMode`. It records every request, so the tests prove
-// whether the preflight let the submit be attempted or stopped it cold.
-
-let stubMode = 'good';
-let stubRequests = [];
-
-function stubCapacityBody({ audience, requestNonce, mode }) {
-  const base = {
-    mode: 'production',
-    publicProductionAuthorised: false,
-    publicProductionActivated: false,
-    personalProductionAuthorised: true,
-    personalProductionActivated: true,
-    killSwitchEngaged: false,
-    reason: 'not-activated',
-    requestedAudience: audience,
-    requestNonce,
-  };
-  if (mode === 'wrong-audience') base.requestedAudience = 'public';
-  if (mode === 'wrong-nonce') base.requestNonce = '0'.repeat(32);
-  if (mode === 'inconsistent') base.personalProductionActivated = false;
-  if (mode === 'kill-switch') {
-    base.personalProductionAuthorised = false;
-    base.personalProductionActivated = true;
-    base.killSwitchEngaged = true;
-    base.personalReason = 'kill-switch-engaged';
-  }
-  return base;
-}
-
-async function bootStubApi(t) {
-  const dir = await mkdtemp(path.join(tmpdir(), 'nova-stub-api-'));
-  const apiState = new ApiStateStore(path.join(dir, 'api-state.json'));
-  const nonceStore = new SqliteNonceStore(path.join(dir, 'nonces.db'));
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://localhost');
-    const pathWithQuery = url.pathname + url.search;
-    stubRequests.push(`${req.method} ${pathWithQuery}`);
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const bodyText = Buffer.concat(chunks).toString('utf8');
-    // The stub verifies the Worker's request with the real verifier.
-    const auth = verifyWorkerAuth(req, req.method, pathWithQuery, bodyText, {
-      transportSecrets: [TEST_SECRET],
-      signingSecrets: [TEST_SIGNING_SECRET],
-      apiState,
-      nonceStore,
-    }, { processStartMs: 0 });
-    if (!auth.ok) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'unauthorised' }));
-      return;
-    }
-    if (req.method === 'GET' && url.pathname === '/internal/capacity') {
-      const audience = url.searchParams.get('audience');
-      const requestNonce = url.searchParams.get('requestNonce');
-      const body = stubCapacityBody({ audience, requestNonce, mode: stubMode });
-      const bodyTextOut = JSON.stringify(body);
-      const signingSecret = stubMode === 'tampered' ? 'wrong-signing-secret' : TEST_SIGNING_SECRET;
-      const timestamp = stubMode === 'stale'
-        ? String(Math.floor(Date.now() / 1000) - 60)
-        : null;
-      const { timestamp: ts, signature } = signCapacityResponse({
-        signingSecret,
-        requestNonce,
-        bodyText: bodyTextOut,
-        timestamp,
-      });
-      res.writeHead(200, {
-        'Content-Type': 'application/json',
-        'X-NOVA-Capacity-Timestamp': ts,
-        'X-NOVA-Capacity-Signature': signature,
-      });
-      res.end(bodyTextOut);
-      return;
-    }
-    // The stub has no submit: a submit attempt is recorded and 404'd.
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'not-found' }));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = server.address().port;
-  return {
-    server, port, dir,
-    async cleanup() {
-      await new Promise((resolve) => server.close(resolve));
-      try { nonceStore.close(); } catch { /* ignore */ }
-      await rm(dir, { recursive: true, force: true });
-    },
-  };
-}
-
-describe('capacity preflight through the Worker boundary (stub API)', () => {
-  let ctx;
-  let stub;
-  before(async () => {
-    stub = await bootStubApi();
-    ctx = await bootProduction({ personalFlag: true, apiOriginOverride: `http://localhost:${stub.port}` });
-  });
-  after(async () => {
-    if (ctx) await ctx.cleanup();
-    if (stub) await stub.cleanup();
-  });
-
-  test('good signed response: the preflight passes and the submit is attempted', async () => {
-    stubMode = 'good';
-    stubRequests = [];
-    const jobId = `nova-job-${randomUUID()}`;
-    const res = await callWorker(ctx.mf, 'POST', '/api/generate', {
-      body: genBody(jobId),
-      headers: genHeaders(),
-    });
-    // The stub has no submit endpoint, so the dispatch fails — but the
-    // preflight PASSED: the submit was attempted, and the job record
-    // was created before the submit.
-    assert.equal(res.status, 503);
-    assert.ok(stubRequests.some((r) => r.startsWith('POST /internal/submit')), 'submit was attempted');
-    assert.ok(await jobRow(ctx.db, jobId), 'D1 job record exists');
-  });
-
-  for (const mode of ['tampered', 'stale', 'wrong-nonce', 'wrong-audience', 'inconsistent', 'kill-switch']) {
-    test(`capacity response ${mode}: 503 capacity-unavailable, no submit attempt, no job record`, async () => {
-      stubMode = mode;
-      stubRequests = [];
-      const jobId = `nova-job-${randomUUID()}`;
-      const res = await callWorker(ctx.mf, 'POST', '/api/generate', {
-        body: genBody(jobId),
-        headers: genHeaders(),
-      });
-      assert.equal(res.status, 503, `mode ${mode}: HTTP ${res.status} ${res.text.slice(0, 200)}`);
-      assert.equal(res.json.error, 'capacity_unavailable');
-      assert.ok(!stubRequests.some((r) => r.startsWith('POST /internal/submit')), `mode ${mode}: submit must not be attempted`);
-      assert.equal(await jobRow(ctx.db, jobId), null, `mode ${mode}: no job record`);
-    });
-  }
-});
-
-describe('capacity preflight with an unreachable API', () => {
-  let ctx;
-  before(async () => {
-    // No API server at all: the origin is a closed port.
-    ctx = await bootProduction({ personalFlag: true, apiOriginOverride: 'http://localhost:1' });
-  });
-  after(async () => { if (ctx) await ctx.cleanup(); });
-
-  test('personal + valid token + unreachable API: 503, no job record', async () => {
-    const jobId = `nova-job-${randomUUID()}`;
-    const res = await callWorker(ctx.mf, 'POST', '/api/generate', {
-      body: genBody(jobId),
-      headers: genHeaders(),
-    });
-    assert.equal(res.status, 503);
-    assert.equal(res.json.error, 'capacity_unavailable');
-    assert.equal(await jobRow(ctx.db, jobId), null);
-  });
-});

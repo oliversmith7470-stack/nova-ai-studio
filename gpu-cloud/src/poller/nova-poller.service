@@ -1,0 +1,24 @@
+[Unit]
+Description=NOVA job poller (Worker-pull model)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nova-api
+# The poller's fetch must go through the egress proxy (same fix as the
+# API): NODE_USE_ENV_PROXY=1 here, and the proxy vars (HTTPS_PROXY,
+# HTTP_PROXY, NO_PROXY + the CA bundle vars) in the unit's environment
+# at install time — the install script copies them from
+# /etc/profile.d/hatch-egress.sh (M4 install step; the credentialed
+# proxy URL rotates and must never be persisted in the repo).
+Environment=NODE_USE_ENV_PROXY=1
+EnvironmentFile=/home/hatch/nova-poller/poller-secret.env
+ExecStart=/usr/bin/node /opt/nova-ai-studio/gpu-cloud/src/poller/poller.mjs --config /home/hatch/nova-poller/config.json
+Restart=on-failure
+RestartSec=10s
+StartLimitBurst=5
+StartLimitIntervalSec=300s
+
+[Install]
+WantedBy=multi-user.target

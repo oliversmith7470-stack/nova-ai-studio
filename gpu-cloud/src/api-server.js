@@ -442,6 +442,16 @@ export function createApiServer(config = {}) {
   const dataDir = config.dataDir ?? process.env.NOVA_API_DATA_DIR ?? DEFAULT_API_DATA_DIR;
   const now = config.now ?? (() => Date.now());
 
+  // Pull model (M2): the Worker no longer calls /internal/submit — the
+  // Worker enqueues in D1 and the VM poller claims. The Worker branch of
+  // /internal/submit returns 503 `pull-model` unless explicitly
+  // re-enabled (the M7 rollback flag: NOVA_ENABLE_INTERNAL_SUBMIT=true
+  // + restart). The NEXORA branch (submitNexora) is a different origin
+  // and is NOT disabled by this flag — the pull-model design does not
+  // cover it.
+  const enableInternalSubmit = config.enableInternalSubmit
+    ?? process.env.NOVA_ENABLE_INTERNAL_SUBMIT === 'true';
+
   // -- Rev 4.8 §4/§6/§11: M2-P activation machinery -------------------------
   // The activation flags are read ONCE at process start from
   // /etc/nova-api/activation.conf (or config.activationConfigPath in
@@ -1296,6 +1306,12 @@ export function createApiServer(config = {}) {
         if (authBranch === 'nexora') {
           const out = await dispatch.submitNexora(body ?? {}, bodyText);
           return send(res, out.status, out.body);
+        }
+        // Pull model (M2): the Worker branch is disabled — the Worker
+        // enqueues in D1 and the VM poller claims. Re-enable with
+        // NOVA_ENABLE_INTERNAL_SUBMIT=true (M7 rollback flag) + restart.
+        if (!enableInternalSubmit) {
+          return send(res, 503, { error: 'pull-model' });
         }
         const out = await dispatch.submitExecutions(body ?? {});
         return send(res, out.status, out.body);

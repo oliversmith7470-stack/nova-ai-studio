@@ -457,8 +457,13 @@ export class DispatchManager {
       jobCanonicalHash: hash,
       origin: 'nova',
       keyId: 'worker',
-      // The caller only reaches this helper from the not-activated
-      // refusal branch, so the personal flag is false by construction.
+      // Callers: the not-activated refusal branch (flag off — the
+      // permit authorises in place of the flag) AND the pull-model
+      // flag-on adoption in _submitExecutionsInner (flag on — a live
+      // permit for this exact job is adopted so it is consumed at
+      // manager-job creation). The predicate ignores personalActivated
+      // (v13 §3.5: the permit authorises IN PLACE OF the flag), so the
+      // value passed here is documentary only.
       personalActivated: false,
       activationValid: typeof this.nexora.isActivationValid === 'function'
         ? this.nexora.isActivationValid()
@@ -1528,6 +1533,20 @@ export class DispatchManager {
             return { status: 503, body: { error: 'no-capacity' } };
           }
         }
+      }
+      // Pull model (M2, design open question 6): a live permit for this
+      // EXACT job is consumed even when the personal flag is on. The
+      // not-activated branch above only adopts a permit when the flag
+      // refuses; a flag-on submit left commissioningPermit null, so the
+      // consumption at manager-job creation never ran and the permit
+      // stayed live forever. Adopt it here when the flag authorised the
+      // job and a live permit exists for this exact request; every
+      // not-ok reason is ignored — the flag already authorised the job,
+      // so a permit is not required, and an expired/consumed permit
+      // authorises (and consumes) nothing.
+      if (commissioningPermit === null && audience === 'personal') {
+        const comm = this._commissioningForRequest(body);
+        if (comm.ok) commissioningPermit = comm.permit;
       }
       // Licence gate (v13 §3.4): EVERY personal job is refused
       // licence-undetermined unless a valid determination covers the

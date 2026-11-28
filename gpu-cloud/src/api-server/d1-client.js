@@ -175,4 +175,12 @@ export class HttpD1Client {
     const res = await this.d1Read('list-expired-rate-limits', params);
     return (res && res.rateLimits) || [];
   }
+
+  // R2 backstop delete (pull model, design §4.4): ask the Worker to
+  // delete one pull-model clip object from the nova-clips bucket. The
+  // VM holds no R2 credentials. Returns the Worker's
+  // { deleted, absent, key }.
+  async r2Delete(key) {
+    return this._call('POST', '/internal/r2-delete', { key });
+  }
 }

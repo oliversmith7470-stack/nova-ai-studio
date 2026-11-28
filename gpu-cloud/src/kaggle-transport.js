@@ -106,8 +106,14 @@ export class KaggleCliTransport {
       // A missing binary surfaces as ENOENT — a configuration error,
       // never a success. A timeout surfaces as ETIMEDOUT. Neither is
       // retried here; the executor's poll timeout bounds the job.
+      // The CLI's output is attached (cliOutput, never logged by this
+      // module) so callers can distinguish "kernel not found" from a
+      // transient failure — the poller's resume-before-push depends on
+      // it. The error MESSAGE is unchanged.
       const code = err && err.code ? String(err.code) : 'unknown';
-      throw new Error(`kaggle CLI failed (${args[0]} ${args[1] ?? ''}): ${code}`);
+      const wrapped = new Error(`kaggle CLI failed (${args[0]} ${args[1] ?? ''}): ${code}`);
+      wrapped.cliOutput = String(err?.stdout ?? '') + String(err?.stderr ?? '');
+      throw wrapped;
     }
     return String(out.stdout ?? '') + String(out.stderr ?? '');
   }
@@ -160,6 +166,27 @@ export class KaggleCliTransport {
       }
     }
     throw new Error(`kaggle kernels status returned an unparseable status for ${kernelId}`);
+  }
+
+  // Does this kernel exist on Kaggle? Returns true when `kernels
+  // status` parses to a known state, false when the CLI reports the
+  // kernel missing (404 / not found), and throws on any other failure
+  // (transient — the caller must NOT treat it as "does not exist" and
+  // push a second kernel). The poller uses this for resume-before-push:
+  // a crashed poller resumes the existing kernel instead of pushing a
+  // duplicate.
+  async exists(kernelId) {
+    if (typeof kernelId !== 'string' || kernelId.length === 0) {
+      throw new Error('KaggleCliTransport.exists requires a kernel id');
+    }
+    try {
+      await this.status(kernelId);
+      return true;
+    } catch (err) {
+      const out = String(err?.cliOutput ?? err?.message ?? '');
+      if (/404|not\s*found/i.test(out)) return false;
+      throw err;
+    }
   }
 
   // Download a completed kernel's output and return the provider report

@@ -56,6 +56,13 @@
 // no dependencies, so it loads in the Workers runtime.
 import { NON_COMMERCIAL_PURPOSES } from "./gpu-cloud/src/api-server/non-commercial-purposes.js";
 
+// Pull model (design v1, 28 Nov 2026): the checkpoint is the server-side
+// pinned value — a payload checkpoint is ignored. Imported from the same
+// single shared module the API-side code uses (gpu-cloud/src/phase6/
+// resource-profiles.js), so the Worker and the poller can never disagree
+// about which checkpoint a job renders with.
+import { CHECKPOINT_SHA256 } from "./gpu-cloud/src/phase6/resource-profiles.js";
+
 const ALLOWED_ORIGINS = [
   "https://nova-ai-studio-5r8o.netlify.app",
   "https://nova-ai-studio-cp5.pages.dev"
@@ -421,19 +428,34 @@ async function handleGemini(request, env) {
 //   job_record_retention_days = 30).
 // - The API process (gpu-cloud/src/api-server.js), the LTX executor, the
 //   frontend, CSP remediation, and the About page are other workstreams'
-//   files and are NOT touched here. The Worker calls the API process over
-//   signed HTTPS (§3.4/§11); when no API origin is configured there is no
-//   production capacity and generation returns the honest 503 (§6.4).
+//   files and are NOT touched here. Pull model (design v1, 28 Nov 2026):
+//   the Worker IS the origin — it never calls the API process. The VM
+//   poller long-polls GET /internal/jobs/next, renders via the existing
+//   Kaggle executor, uploads the clip to R2, and posts the result to
+//   POST /internal/jobs/:id/result. There is no NOVA_API_ORIGIN in this
+//   model (unset at cutover, M6).
 // - The old /api/motion-generate + /api/motion-status routes were RETIRED
 //   25 Nov 2026 per Rev 2 §4.1, in the same change that retargeted the
 //   frontend to /api/generate + /api/status (assets/js/main.js). The
 //   verbatim Wan 503 message was retired with them. /api/gemini is untouched.
 //
 // Environment (deployment configuration, never hardcoded):
-// - NOVA_API_ORIGIN: API-process origin; a resolvable HOSTNAME is mandatory
-//   (Rev 3 §C-1.7 — a literal IP is rejected, the API is treated as
-//   unconfigured). NOVA_API_SECRET: shared HMAC secret (current).
-//   NOVA_API_SECRET_PREVIOUS: previous secret during rotation overlap.
+// - NOVA_API_SECRET: shared HMAC secret (current) — verifies API-process
+//   calls to the Worker (POST /internal/d1-apply, /internal/licence-
+//   record). NOVA_API_SECRET_PREVIOUS: previous secret during rotation
+//   overlap. NOVA_SIGNING_SECRET (+ _PREVIOUS): signs the canonical
+//   request (HMAC-SHA-256) for those same internal calls.
+// - NOVA_POLLER_SECRET (+ NOVA_POLLER_SECRET_PREVIOUS) and
+//   NOVA_POLLER_SIGNING_SECRET (+ _PREVIOUS): the SEPARATE two-secret
+//   pair for the VM poller (key id poller-v1). Set on Pages at deploy
+//   (M4); the VM-side value lives in the poller's home-directory config.
+// - NOVA_R2_ACCOUNT_ID, NOVA_R2_ACCESS_KEY_ID, NOVA_R2_SECRET_ACCESS_KEY:
+//   R2 S3 credentials for presigning (bucket nova-clips). Set at deploy
+//   (M4). The VM never holds R2 credentials.
+// - NOVA_PERSONAL_PRODUCTION_ACTIVATED / NOVA_PUBLIC_PRODUCTION_ACTIVATED
+//   ("true"/"false"): Worker-side activation flags, set at deploy (M4)
+//   to match the API host's activation.conf at cutover. Public stays
+//   "false" (no permitted provider exists).
 // - NOVA_API_MODE: "controlled-test" | "production" (default production).
 //   NOVA_TEST_KEY: preview-only test credential (controlled-test mode only).
 // - NOVA_IP_HASH_SALT: salt for keyed-hash IP storage (§14.3).
@@ -449,9 +471,27 @@ const PHASE3_RETENTION_ALERT_ROWS = 10000; // Rev 3.1 §A-3.1.4.2
 const PHASE3_RETENTION_ALERT_BYTES = 10 * 1024 * 1024;
 const PHASE3_JOB_TIMEOUT_MS = 30 * 60 * 1000; // Rev 2 §6.3 video default
 const PHASE3_ACK_WINDOW_MS = 60 * 1000; // Rev 3.1 §A-3.1.2.2 (API side)
-const PHASE3_SUBMIT_TIMEOUT_MS = 10000; // Rev 2 §3.5
-const PHASE3_STATUS_TIMEOUT_MS = 5000; // Rev 2 §3.5
-const PHASE3_DOWNLOAD_IDLE_TIMEOUT_MS = 30000; // Rev 2 §3.5
+
+// Pull model (design v1, 28 Nov 2026) — Worker-pull constants. The Worker
+// is the origin; the VM poller long-polls GET /internal/jobs/next and the
+// API process is never called. There is no NOVA_API_ORIGIN in this model
+// (unset at cutover, M6); any remaining reference to it is dead code and
+// was removed with the push-model call path.
+const PULL_POLL_HOLD_MS_DEFAULT = 30000; // long-poll hold (§3.2)
+const PULL_POLL_HOLD_MS_MAX = 30000;
+const PULL_POLL_RECHECK_MS = 2000; // re-check interval inside a hold
+const PULL_LEASE_MS = 15 * 60 * 1000; // claim lease (15 min)
+const PULL_HEARTBEAT_MS = 5 * 60 * 1000; // poller heartbeat interval
+const PULL_HEARTBEAT_STALE_MS = 15 * 60 * 1000; // watchdog: heartbeat older than this is stale
+const PULL_MAX_ATTEMPTS = 3; // claims before dead-letter
+const PULL_JOB_EXPIRY_MS = 24 * 60 * 60 * 1000; // queued job expires after 24 h
+const PULL_UPLOAD_URL_TTL_SEC = 12 * 60 * 60; // presigned PUT expiry (12 h, executor backstop)
+const PULL_DOWNLOAD_URL_TTL_SEC = 15 * 60; // presigned GET expiry (15 min)
+const PULL_POLLER_MIN_INTERVAL_MS = 5000; // ≥ 1 poll per 5 s per poller id (429 above it)
+const PULL_MAX_CLIP_BYTES = 500 * 1024 * 1024; // design cap: 500 MB per clip
+const PULL_R2_BUCKET = "nova-clips"; // R2 Standard bucket (§4.1)
+const PULL_QUEUE_TERMINAL = new Set(["done", "failed", "dead"]);
+const PULL_POLLER_ID = "poller-1"; // the design authorises exactly one poller
 
 // v2: the canonical request includes the audience (and, for personal
 // requests, the non-commercial purpose) — two requests that differ only
@@ -938,42 +978,226 @@ async function hmacSha256Hex(keyText, message) {
 // secret is presented in X-NOVA-API-SECRET; the SIGNING secret keys the
 // HMAC. Both are required — a missing signing secret throws instead of
 // silently falling back to the transport secret. Returns the headers.
-async function signApiCall(transportSecret, signingSecret, method, path, bodyText) {
-  if (typeof transportSecret !== "string" || transportSecret.length === 0) {
-    throw new Error("signApiCall requires the transport secret (NOVA_API_SECRET)");
+// ------------------------------------------------- R2 SigV4 (pull model)
+// Pull model (design v1 §4.2/§4.3): the Worker mints presigned
+// S3-compatible URLs for the nova-clips bucket — PUT for the poller
+// upload, GET for the browser download — and a signed HEAD to verify a
+// clip before marking a job done. The VM never holds R2 credentials.
+// The Worker holds them as env vars set at deploy (M4):
+//   NOVA_R2_ACCOUNT_ID (not secret), NOVA_R2_ACCESS_KEY_ID,
+//   NOVA_R2_SECRET_ACCESS_KEY.
+// Region is "auto" (R2). The S3 endpoint form is path-style, per the R2
+// docs (https://<account>.r2.cloudflarestorage.com/<bucket>/<key>).
+// No secret value is ever logged.
+
+function bytesToHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hmacSha256Bytes(keyBytes, message) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(message)
+  );
+  return new Uint8Array(sig);
+}
+
+function sigV4AmzDate(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return (
+    d.getUTCFullYear() +
+    p(d.getUTCMonth() + 1) +
+    p(d.getUTCDate()) +
+    "T" +
+    p(d.getUTCHours()) +
+    p(d.getUTCMinutes()) +
+    p(d.getUTCSeconds()) +
+    "Z"
+  );
+}
+
+async function sigV4Sign(secretKey, datestamp, stringToSign) {
+  const kDate = await hmacSha256Bytes(
+    new TextEncoder().encode("AWS4" + secretKey),
+    datestamp
+  );
+  const kRegion = await hmacSha256Bytes(kDate, "auto");
+  const kService = await hmacSha256Bytes(kRegion, "s3");
+  const kSigning = await hmacSha256Bytes(kService, "aws4_request");
+  return bytesToHex(await hmacSha256Bytes(kSigning, stringToSign));
+}
+
+// Returns the R2 endpoint pieces, or null when the Worker is not
+// configured for R2 (missing credentials). Callers fail closed on null.
+function r2Endpoint(env) {
+  const accountId = env.NOVA_R2_ACCOUNT_ID;
+  const accessKey = env.NOVA_R2_ACCESS_KEY_ID;
+  const secretKey = env.NOVA_R2_SECRET_ACCESS_KEY;
+  if (
+    typeof accountId !== "string" || accountId.length === 0 ||
+    typeof accessKey !== "string" || accessKey.length === 0 ||
+    typeof secretKey !== "string" || secretKey.length === 0
+  ) {
+    return null;
   }
-  if (typeof signingSecret !== "string" || signingSecret.length === 0) {
-    throw new Error("signApiCall requires the signing secret (NOVA_SIGNING_SECRET)");
-  }
-  const timestamp = Math.floor(Date.now() / 1000).toString();
-  const nonceBytes = new Uint8Array(16);
-  crypto.getRandomValues(nonceBytes);
-  const nonce = [...nonceBytes]
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  const bodyHash = await sha256Hex(bodyText);
-  const canonical = [method, path, timestamp, nonce, bodyHash].join("\n");
-  const signature = await hmacSha256Hex(signingSecret, canonical);
   return {
-    "X-NOVA-API-SECRET": transportSecret,
-    "X-NOVA-SIGNATURE": signature,
-    "X-NOVA-TIMESTAMP": timestamp,
-    "X-NOVA-NONCE": nonce,
-    "Content-Type": "application/json"
+    accountId,
+    accessKey,
+    secretKey,
+    host: accountId + ".r2.cloudflarestorage.com"
   };
+}
+
+// Mint a presigned URL for one R2 object. method is "PUT" (poller upload)
+// or "GET" (browser download). extraQuery adds signed query params
+// (e.g. response-content-disposition for downloads). Returns the URL
+// string, or null when R2 is not configured. Only "host" is a signed
+// header, so the poller may add Content-Type / x-amz-meta-* headers to
+// the PUT freely.
+async function r2PresignedUrl(env, method, key, expiresInSec, extraQuery) {
+  const ep = r2Endpoint(env);
+  if (!ep) return null;
+  const now = new Date();
+  const amzdate = sigV4AmzDate(now);
+  const datestamp = amzdate.slice(0, 8);
+  const scope = datestamp + "/auto/s3/aws4_request";
+  const encodedKey = key.split("/").map(encodeURIComponent).join("/");
+  const params = {
+    "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+    "X-Amz-Credential": ep.accessKey + "/" + scope,
+    "X-Amz-Date": amzdate,
+    "X-Amz-Expires": String(expiresInSec),
+    "X-Amz-SignedHeaders": "host",
+    ...(extraQuery || {})
+  };
+  const canonicalQuery = Object.keys(params)
+    .sort()
+    .map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(params[k]))
+    .join("&");
+  const canonicalRequest = [
+    method,
+    "/" + PULL_R2_BUCKET + "/" + encodedKey,
+    canonicalQuery,
+    "host:" + ep.host + "\n",
+    "host",
+    "UNSIGNED-PAYLOAD"
+  ].join("\n");
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzdate,
+    scope,
+    await sha256Hex(canonicalRequest)
+  ].join("\n");
+  const signature = await sigV4Sign(ep.secretKey, datestamp, stringToSign);
+  return (
+    "https://" + ep.host + "/" + PULL_R2_BUCKET + "/" + encodedKey +
+    "?" + canonicalQuery + "&X-Amz-Signature=" + signature
+  );
+}
+
+// Signed HEAD for one R2 object (clip verification at `done`, design
+// §3.3). Returns { exists: true, sha256 } (sha256 is the
+// x-amz-meta-sha256 value, or null when absent), { exists: false } on
+// 404, or throws on transport/other-status errors. The empty-body hash
+// is the SigV4 payload hash for a HEAD with no body.
+async function r2HeadObject(env, key) {
+  const ep = r2Endpoint(env);
+  if (!ep) return { exists: false, error: "r2-unconfigured" };
+  const now = new Date();
+  const amzdate = sigV4AmzDate(now);
+  const datestamp = amzdate.slice(0, 8);
+  const scope = datestamp + "/auto/s3/aws4_request";
+  const encodedKey = key.split("/").map(encodeURIComponent).join("/");
+  const emptyHash = await sha256Hex("");
+  const canonicalRequest = [
+    "HEAD",
+    "/" + PULL_R2_BUCKET + "/" + encodedKey,
+    "",
+    "host:" + ep.host + "\n",
+    "host",
+    emptyHash
+  ].join("\n");
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzdate,
+    scope,
+    await sha256Hex(canonicalRequest)
+  ].join("\n");
+  const signature = await sigV4Sign(ep.secretKey, datestamp, stringToSign);
+  const url = "https://" + ep.host + "/" + PULL_R2_BUCKET + "/" + encodedKey;
+  const res = await fetch(url, {
+    method: "HEAD",
+    headers: {
+      Authorization:
+        "AWS4-HMAC-SHA256 Credential=" + ep.accessKey + "/" + scope +
+        ", SignedHeaders=host, Signature=" + signature,
+      "X-Amz-Date": amzdate,
+      "X-Amz-Content-Sha256": emptyHash
+    },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (res.status === 404) return { exists: false };
+  if (res.status !== 200) {
+    throw new Error("R2 HEAD failed: " + res.status);
+  }
+  return {
+    exists: true,
+    sha256: res.headers.get("x-amz-meta-sha256") || null,
+    contentLength: res.headers.get("Content-Length")
+      ? Number(res.headers.get("Content-Length"))
+      : null
+  };
+}
+
+// Delete one R2 object (storage-runner backstop, design §4.4 — the
+// lifecycle rule is the primary deleter; this is the backstop for an
+// object whose expiry the lifecycle rule missed). Mints a short-lived
+// presigned DELETE URL and fetches it. Returns { deleted: true } on
+// 200/204, { deleted: false, absent: true } on 404 (already gone —
+// idempotent, never an error), or throws on transport/other-status
+// errors. Returns { deleted: false, error: "r2-unconfigured" } when
+// R2 is not configured (the caller fails closed).
+async function r2DeleteObject(env, key) {
+  const url = await r2PresignedUrl(env, "DELETE", key, 60);
+  if (!url) return { deleted: false, error: "r2-unconfigured" };
+  const res = await fetch(url, {
+    method: "DELETE",
+    signal: AbortSignal.timeout(10000)
+  });
+  if (res.status === 404) return { deleted: false, absent: true };
+  if (res.status !== 200 && res.status !== 204) {
+    throw new Error("R2 DELETE failed: " + res.status);
+  }
+  return { deleted: true };
 }
 
 // Worker as verifier (API process -> Worker, /internal/*).
 // Returns { ok: true } or { ok: false, step } (step is logged, never
 // returned to the caller). Supports the rotation overlap: the presented
 // secret may be the current or the previous secret.
-async function verifyInternalAuth(request, env, bodyText) {
+// Generic two-secret verifier: the same shape the API side uses in
+// gpu-cloud/src/api-server/auth.js. Transport secret (step 1) + HMAC
+// signature over method\npath\ntimestamp\nnonce\nbodyHash (step 4) +
+// single-use nonce (step 5). The caller supplies the secret sets, so the
+// API secret and the poller secret are never interchangeable — a request
+// signed with one cannot authenticate as the other.
+async function verifyTwoSecretRequest(request, env, bodyText, secrets, signingSecrets) {
   const db = env.NOVA_DB;
   if (!db) return { ok: false, step: 1 };
-  const secrets = [env.NOVA_API_SECRET, env.NOVA_API_SECRET_PREVIOUS]
-    .filter((s) => typeof s === "string" && s.length > 0);
-  const signingSecrets = [env.NOVA_SIGNING_SECRET, env.NOVA_SIGNING_SECRET_PREVIOUS]
-    .filter((s) => typeof s === "string" && s.length > 0);
+  secrets = (secrets || []).filter(
+    (s) => typeof s === "string" && s.length > 0
+  );
+  signingSecrets = (signingSecrets || []).filter(
+    (s) => typeof s === "string" && s.length > 0
+  );
   // (1) A Worker without a signing secret authenticates nothing.
   if (secrets.length === 0 || signingSecrets.length === 0) return { ok: false, step: 1 };
 
@@ -1048,6 +1272,218 @@ async function verifyInternalAuth(request, env, bodyText) {
     return { ok: false, step: 5 };
   }
   return { ok: true };
+}
+
+// Worker as verifier (API process -> Worker, /internal/*).
+// Returns { ok: true } or { ok: false, step } (step is logged, never
+// returned to the caller). Supports the rotation overlap: the presented
+// secret may be the current or the previous secret.
+async function verifyInternalAuth(request, env, bodyText) {
+  return verifyTwoSecretRequest(
+    request,
+    env,
+    bodyText,
+    [env.NOVA_API_SECRET, env.NOVA_API_SECRET_PREVIOUS],
+    [env.NOVA_SIGNING_SECRET, env.NOVA_SIGNING_SECRET_PREVIOUS]
+  );
+}
+
+// Pull model: VM poller -> Worker, /internal/jobs/*. The poller secret
+// (NOVA_POLLER_SECRET, key id poller-v1) is a SEPARATE secret from the
+// owner token and from the API secret; it is set on Pages at deploy
+// (M4) and lives in the poller's home-directory config on the VM. The
+// poller must also present X-NOVA-POLLER-ID: poller-1 (the design
+// authorises exactly one poller). A poller request can never
+// authenticate as an API call, and vice versa.
+async function verifyPollerAuth(request, env, bodyText) {
+  const keyId = request.headers.get("X-NOVA-POLLER-KEY-ID") || "";
+  if (keyId !== "poller-v1") return { ok: false, step: 0 };
+  const pollerId = request.headers.get("X-NOVA-POLLER-ID") || "";
+  if (pollerId !== PULL_POLLER_ID) return { ok: false, step: 0 };
+  return verifyTwoSecretRequest(
+    request,
+    env,
+    bodyText,
+    [env.NOVA_POLLER_SECRET, env.NOVA_POLLER_SECRET_PREVIOUS],
+    [env.NOVA_POLLER_SIGNING_SECRET, env.NOVA_POLLER_SIGNING_SECRET_PREVIOUS]
+  );
+}
+
+// ------------------------------------------------- Pull-model helpers
+// Activation flags in the pull model are Worker-side Pages env vars
+// (set at deploy, M4, to match the API host's activation.conf at
+// cutover). The Worker no longer asks the API for capacity — there is
+// no API origin in this model. If the env vars and the host file ever
+// disagree, the dispatch-time VM-side commissioning check governs;
+// the Worker-side flag only controls what the site admits.
+function personalProductionActivated(env) {
+  return env.NOVA_PERSONAL_PRODUCTION_ACTIVATED === "true";
+}
+function publicProductionActivated(env) {
+  return env.NOVA_PUBLIC_PRODUCTION_ACTIVATED === "true";
+}
+
+// Licence mirror (design v1 §7.2): true when a determination for the
+// pinned checkpoint is mirrored in D1. The mirror is a fail-fast copy
+// only; the authoritative record is the VM-side file, checked by the
+// poller at dispatch.
+async function licenceMirrorSatisfied(db, checkpointSha256) {
+  try {
+    const row = await db
+      .prepare(
+        "SELECT determination_id FROM licence_mirror WHERE checkpoint_sha256 = ? LIMIT 1"
+      )
+      .bind(checkpointSha256)
+      .first();
+    return !!row;
+  } catch {
+    return false;
+  }
+}
+
+// Poller liveness (design v1 §7.3): the poller is alive when it has
+// polled within the last 5 minutes.
+async function pollerAlive(db, nowMs) {
+  try {
+    const row = await db
+      .prepare(
+        "SELECT last_poll_at FROM poller_heartbeat WHERE poller_id = ?"
+      )
+      .bind(PULL_POLLER_ID)
+      .first();
+    return !!row && nowMs - row.last_poll_at < PULL_HEARTBEAT_MS;
+  } catch {
+    return false;
+  }
+}
+
+// Claim the oldest queued personal job, atomically. The UPDATE…RETURNING
+// is a single D1 statement, so two pollers (there is only one by design)
+// could never claim the same row. The claim is recorded with the
+// caller, the attempt count, and a 15-minute lease. Returns the queue
+// row, or null when nothing is queued. A job marked
+// proof-in-flight-external is never claimed (it is retrieved outside
+// the pull model by the operator).
+async function claimNextJob(db, pollerId, nowMs) {
+  const row = await db
+    .prepare(
+      `UPDATE pull_queue
+         SET state = 'claimed', claimed_by = ?, claimed_at = ?,
+             lease_until = ?, heartbeat_at = ?, attempts = attempts + 1,
+             updated_at = ?
+       WHERE job_id = (
+         SELECT job_id FROM pull_queue
+         WHERE state = 'queued'
+           AND audience = 'personal'
+         ORDER BY created_at ASC, job_id ASC
+         LIMIT 1
+       )
+       RETURNING job_id, canonical_hash, attempts, created_at`
+    )
+    .bind(pollerId, nowMs, nowMs + PULL_LEASE_MS, nowMs, nowMs)
+    .first();
+  return row || null;
+}
+
+// Watchdog sweep (design v1 §2.3). Runs on the 15-minute reconcile
+// trigger (handleScheduled) AND at claim time, because Pages Functions
+// have no cron triggers — the design's 5-minute cron watchdog is
+// replaced by these two triggers (see the design-deviations note in
+// the M1 report). Effects, all recorded:
+//  - claimed/rendering with a stale heartbeat (> 15 min) and
+//    attempts < 3: back to queued (the poller crashed or lost its
+//    lease; requeue is safe because the kernel slug is deterministic).
+//  - claimed/rendering with a stale heartbeat and attempts >= 3: dead
+//    (dead-letter; the operator must intervene).
+//  - queued for more than 24 h: failed 'permit-never-issued' (the
+//    operator never issued a permit for the job's hash).
+// Returns { requeued, deadLettered, expired }.
+async function sweepStaleClaims(db, nowMs) {
+  const out = { requeued: 0, deadLettered: 0, expired: 0 };
+  const staleAt = nowMs - PULL_HEARTBEAT_STALE_MS;
+  try {
+    const re = await db
+      .prepare(
+        `UPDATE pull_queue
+           SET state = 'queued', claimed_by = NULL, claimed_at = NULL,
+               lease_until = NULL, heartbeat_at = NULL, updated_at = ?
+         WHERE state IN ('claimed', 'rendering')
+           AND heartbeat_at < ?
+           AND attempts < ?`
+      )
+      .bind(nowMs, staleAt, PULL_MAX_ATTEMPTS)
+      .run();
+    out.requeued = re && re.meta ? re.meta.changes || 0 : 0;
+  } catch (e) {
+    console.error("[NOVA] pull watchdog requeue failed:", e && e.message);
+  }
+  try {
+    const dead = await db
+      .prepare(
+        `UPDATE pull_queue
+           SET state = 'dead', error = 'lease-expired', updated_at = ?
+         WHERE state IN ('claimed', 'rendering')
+           AND heartbeat_at < ?
+           AND attempts >= ?`
+      )
+      .bind(nowMs, staleAt, PULL_MAX_ATTEMPTS)
+      .run();
+    out.deadLettered = dead && dead.meta ? dead.meta.changes || 0 : 0;
+  } catch (e) {
+    console.error("[NOVA] pull watchdog dead-letter failed:", e && e.message);
+  }
+  try {
+    const old = await db
+      .prepare(
+        "SELECT job_id FROM pull_queue WHERE state = 'queued' AND created_at < ?"
+      )
+      .bind(nowMs - PULL_JOB_EXPIRY_MS)
+      .all();
+    const rows = old && old.results ? old.results : [];
+    for (const r of rows) {
+      const idxRows = await db
+        .prepare("SELECT DISTINCT scene_index FROM scenes WHERE job_id = ?")
+        .bind(r.job_id)
+        .all();
+      const indexes = ((idxRows && idxRows.results) || []).map(
+        (x) => x.scene_index
+      );
+      await markJobFailed(db, r.job_id, indexes, "permit-never-issued", nowMs);
+      await db
+        .prepare(
+          "UPDATE pull_queue SET state = 'failed', error = 'permit-never-issued', updated_at = ? WHERE job_id = ? AND state = 'queued'"
+        )
+        .bind(nowMs, r.job_id)
+        .run();
+      out.expired += 1;
+    }
+  } catch (e) {
+    console.error("[NOVA] pull watchdog expiry failed:", e && e.message);
+  }
+  return out;
+}
+
+// Queue position for a job: 1 + the number of queued jobs created
+// before it (1 = next to be claimed). Best-effort; 1 on any failure.
+async function pullQueuePosition(db, jobId) {
+  try {
+    const self = await db
+      .prepare("SELECT created_at FROM pull_queue WHERE job_id = ?")
+      .bind(jobId)
+      .first();
+    if (!self) return 1;
+    const row = await db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM pull_queue
+         WHERE state = 'queued'
+           AND (created_at < ? OR (created_at = ? AND job_id < ?))`
+      )
+      .bind(self.created_at, self.created_at, jobId)
+      .first();
+    return (row ? Number(row.c) : 0) + 1;
+  } catch {
+    return 1;
+  }
 }
 
 // ------------------------------------------- Kaggle status vocabulary
@@ -1269,61 +1705,6 @@ function planIndexesFromJob(job) {
 // controlled-test harness uses it). The origin is a deployment parameter,
 // never hardcoded, never guessed.
 
-function apiOrigin(env) {
-  const origin = env.NOVA_API_ORIGIN;
-  if (typeof origin !== "string" || origin.length === 0) return null;
-  let url;
-  try {
-    url = new URL(origin);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-  const host = url.hostname;
-  const ipv4 = /^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)){3}$/;
-  const ipv6 = /^[0-9a-fA-F:]+:[0-9a-fA-F:]*$/;
-  if (ipv4.test(host)) return null;
-  if (host.includes(":") && ipv6.test(host)) return null;
-  return origin.replace(/\/+$/, "");
-}
-
-// One signed call to the API process. Returns { status, json, text } or
-// throws { code: "TIMEOUT" | "NETWORK", message }. A 401 is never retried
-// by the caller (Rev 2 §3.5): it is a credential error.
-async function callApi(env, method, path, bodyObj, timeoutMs) {
-  const origin = apiOrigin(env);
-  const secret = env.NOVA_API_SECRET;
-  const signingSecret = env.NOVA_SIGNING_SECRET;
-  if (!origin || !secret || !signingSecret) {
-    const e = new Error("API process is not configured.");
-    e.code = "NOT_CONFIGURED";
-    throw e;
-  }
-  const bodyText = bodyObj === undefined ? "" : JSON.stringify(bodyObj);
-  const headers = await signApiCall(secret, signingSecret, method, path, bodyText);
-  let response;
-  try {
-    response = await fetch(origin + path, {
-      method,
-      headers,
-      body: method === "GET" ? undefined : bodyText,
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-  } catch (e) {
-    const err = new Error("API call failed: " + (e && e.name ? e.name : "network"));
-    err.code = e && e.name === "TimeoutError" ? "TIMEOUT" : "NETWORK";
-    throw err;
-  }
-  const text = await response.text();
-  let json = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    json = null;
-  }
-  return { status: response.status, json, text };
-}
-
 // ------------------------------------------------- Owner-token gate (§4.1)
 // Rev 4.8 §5.3 + reviewer correction: the Worker verifies the ACTUAL
 // owner token (env.NOVA_OWNER_TOKEN) with a constant-time comparison.
@@ -1370,279 +1751,12 @@ function verifyOwnerToken(env, presented) {
 // (authorised implies activated, production mode, no kill-switch; a
 // reason is present exactly when the mode is unauthorised). Returns
 // { ok: true, body } or { ok: false, reason }.
-const CAPACITY_REASONS = [
-  "kill-switch-engaged",
-  "not-activated",
-  "no-production-executor",
-  "ceiling",
-  "quota-exhausted",
-  "storage-full",
-  "no-worker"
-];
-const CAPACITY_FRESHNESS_SECONDS = 5;
-
-async function verifyCapacityResponseWorker({
-  signingSecret,
-  timestamp,
-  signature,
-  requestNonce,
-  expectedAudience,
-  bodyText,
-  nowSec = Math.floor(Date.now() / 1000)
-} = {}) {
-  const reject = (reason) => ({ ok: false, reason });
-  if (typeof signingSecret !== "string" || signingSecret.length === 0) {
-    return reject("no-signing-secret");
-  }
-  if (!/^[0-9a-f]{64}$/i.test(signature ?? "")) return reject("bad-signature");
-  if (!/^[0-9]+$/.test(String(timestamp ?? ""))) return reject("bad-timestamp");
-  const ts = Number(timestamp);
-  if (Math.abs(nowSec - ts) > CAPACITY_FRESHNESS_SECONDS) return reject("stale-timestamp");
-  if (!/^[0-9a-f]{32}$/i.test(requestNonce ?? "")) return reject("bad-nonce");
-  const expected = await hmacSha256Hex(
-    signingSecret,
-    ts + "\n" + requestNonce + "\n" + (await sha256Hex(bodyText ?? ""))
-  );
-  if (!timingSafeEqual(hexToBytes(expected), hexToBytes(signature))) {
-    return reject("signature-mismatch");
-  }
-  let body;
-  try {
-    body = JSON.parse(bodyText);
-  } catch {
-    return reject("malformed-body");
-  }
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return reject("malformed-body");
-  }
-  const boolField = (name) => typeof body[name] === "boolean";
-  if (typeof body.mode !== "string") return reject("malformed-body");
-  if (!boolField("publicProductionAuthorised")) return reject("malformed-body");
-  if (!boolField("publicProductionActivated")) return reject("malformed-body");
-  if (!boolField("personalProductionAuthorised")) return reject("malformed-body");
-  if (!boolField("personalProductionActivated")) return reject("malformed-body");
-  if (!boolField("killSwitchEngaged")) return reject("malformed-body");
-  if (body.requestedAudience !== expectedAudience) return reject("audience-mismatch");
-  if (body.requestNonce !== requestNonce) return reject("nonce-mismatch");
-  if (body.publicProductionAuthorised && !body.publicProductionActivated) {
-    return reject("inconsistent-authorised-without-activated");
-  }
-  if (body.personalProductionAuthorised && !body.personalProductionActivated) {
-    return reject("inconsistent-authorised-without-activated");
-  }
-  if (body.publicProductionAuthorised && body.mode !== "production") {
-    return reject("inconsistent-authorised-without-production-mode");
-  }
-  if (body.personalProductionAuthorised && body.mode !== "production") {
-    return reject("inconsistent-authorised-without-production-mode");
-  }
-  if (body.publicProductionAuthorised && body.killSwitchEngaged) {
-    return reject("inconsistent-authorised-with-kill-switch");
-  }
-  if (body.personalProductionAuthorised && body.killSwitchEngaged) {
-    return reject("inconsistent-authorised-with-kill-switch");
-  }
-  const reasonOk = (present, value) => {
-    if (present) return CAPACITY_REASONS.includes(value);
-    return value === undefined;
-  };
-  if (!reasonOk(!body.publicProductionAuthorised, body.reason)) {
-    return reject("inconsistent-reason");
-  }
-  if (!reasonOk(!body.personalProductionAuthorised, body.personalReason)) {
-    return reject("inconsistent-reason");
-  }
-  return { ok: true, body };
-}
-
-// Capacity preflight for a personal request (Rev 4.8 §4.3): the Worker
-// asks the API for a signed capacity response for the personal audience
-// (two-secret signed, 5 s timeout) and verifies it through
-// verifyCapacityResponseWorker before routing on it. Returns
-// { ok: true, body } or { ok: false, reason } where reason is
-// "not-configured" (no API origin / transport secret / signing secret),
-// "api-unreachable" (transport failure or a non-200 response), or the
-// verification rejection reason. A failed preflight creates NO job
-// record — the request is 503'd before anything is saved.
-async function callCapacityPreflight(env, audience, timeoutMs = 5000) {
-  const origin = apiOrigin(env);
-  const transport = env.NOVA_API_SECRET;
-  const signing = env.NOVA_SIGNING_SECRET;
-  if (!origin || !transport || !signing) {
-    return { ok: false, reason: "not-configured" };
-  }
-  const nonceBytes = new Uint8Array(16);
-  crypto.getRandomValues(nonceBytes);
-  const nonce = [...nonceBytes]
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  const path =
-    "/internal/capacity?audience=" + audience + "&requestNonce=" + nonce;
-  let res;
-  try {
-    const headers = await signApiCall(transport, signing, "GET", path, "");
-    res = await fetch(origin + path, {
-      method: "GET",
-      headers,
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-  } catch {
-    return { ok: false, reason: "api-unreachable" };
-  }
-  const bodyText = await res.text();
-  if (res.status !== 200) return { ok: false, reason: "api-unreachable" };
-  const timestamp = res.headers.get("X-NOVA-Capacity-Timestamp") || "";
-  const signature = res.headers.get("X-NOVA-Capacity-Signature") || "";
-  const verified = await verifyCapacityResponseWorker({
-    signingSecret: signing,
-    timestamp,
-    signature,
-    requestNonce: nonce,
-    expectedAudience: audience,
-    bodyText
-  });
-  if (!verified.ok) return { ok: false, reason: verified.reason };
-  return { ok: true, body: verified.body };
-}
-
 // POST /internal/submit (Rev 2 §3.4, Rev 3.2 §B-3.2.8): the response
 // carries dispatchState "slot-claimed" (or "executor-accepted" when
 // acceptance already arrived). The 202 is returned after the spending
 // reservation exists AND the slot is claimed — executor acceptance is
 // confirmed asynchronously and reported through status, not a precondition
 // of the 202. A spending reservation alone is never sufficient for a 202.
-async function submitToApi(env, job, executions, deploymentMode) {
-  const body = {
-    jobId: job.id,
-    mode: job.mode,
-    model: "ltx-video-2b",
-    frames: 121,
-    resolution: "1024x576",
-    fps: 24,
-    deploymentMode,
-    sceneExecutions: executions.map((x) => ({
-      sceneIndex: x.sceneIndex,
-      attempt: x.attempt,
-      executionId: x.executionId,
-      idempotencyKey: x.executionId
-    }))
-  };
-  if (job.mode === "single") {
-    body.prompt = job.prompt;
-  } else {
-    body.scenes = job.scenes;
-  }
-  // Personal binding (Rev 4.8 §5.3, M2-P round 2): the submit carries
-  // the audience, the explicitly selected purpose, and the
-  // Worker-asserted ownerTokenId (env.NOVA_OWNER_TOKEN_ID, never a
-  // request-supplied identifier). It does NOT carry a
-  // nonCommercialAttested boolean — the API never trusts one, and
-  // generates its own signed attestation server-side after its own
-  // checks. The API's own ownerTokenId check is a secondary
-  // consistency check on this value, not owner authentication.
-  // Public jobs carry no audience field here (the API defaults them to
-  // public) and no attestation.
-  if (job.audience === "personal") {
-    body.audience = "personal";
-    body.nonCommercialPurpose = job.nonCommercialPurpose;
-    body.ownerTokenId = job.ownerTokenId;
-  }
-  return callApi(env, "POST", "/internal/submit", body, PHASE3_SUBMIT_TIMEOUT_MS);
-}
-
-// Execution-level status lookup (Rev 3 §C-1.8). The idempotency key IS the
-// execution ID (§5.2). This is the endpoint the Worker uses to resolve an
-// uncertain submission — never the parent aggregation endpoint, which
-// cannot identify one execution. Returns the parsed body or null.
-async function lookupExecution(env, executionId) {
-  const path =
-    "/internal/status?executionId=" + encodeURIComponent(executionId);
-  const res = await callApi(env, "GET", path, undefined, PHASE3_STATUS_TIMEOUT_MS);
-  if (res.status === 404) return { absent: true };
-  if (res.status !== 200 || !res.json) return null;
-  return res.json;
-}
-
-// Resolve an uncertain submission (Rev 3.1 §A-3.1.2.3, Rev 3.2 §B-3.2.3).
-// Called once, after a submit whose outcome is unknown (timeout / network
-// / 5xx). Never blindly re-submits. Returns one of:
-//   { decision: "proceed" }            — journal shows dispatched/provider-ack
-//   { decision: "resubmit" }           — journal shows submitted/reservation
-//                                        with no manager job, or absent
-//   { decision: "failed", reason }     — journal shows failed
-//   { decision: "unknown" }            — executor unreachable / lookup failed;
-//                                        hold, do not fail, do not redispatch
-// The state value is normalised through normalizeExecutorState() first, so
-// a raw KernelWorkerStatus.* value from the API process is interpreted
-// fail-closed rather than misread (see the mapping decision above).
-function decideFromJournalState(journal) {
-  if (!journal || journal.absent) return { decision: "resubmit" };
-  const raw = journal.state || journal.executorState || "";
-  const journalStates = new Set([
-    "submitted", "reservation", "dispatched", "provider-ack", "failed"
-  ]);
-  if (journalStates.has(raw)) {
-    if (raw === "dispatched" || raw === "provider-ack") {
-      return { decision: "proceed" };
-    }
-    if (raw === "failed") {
-      return { decision: "failed", reason: journal.error || "dispatch-failed" };
-    }
-    return { decision: "resubmit" }; // submitted / reservation
-  }
-  // Not a journal state: interpret it as an executor state, fail-closed.
-  const exec = normalizeExecutorState(raw);
-  if (exec === "accepted" || exec === "running") {
-    return { decision: "proceed" };
-  }
-  if (exec === "failed") {
-    return {
-      decision: "failed",
-      reason: kaggleCancelReason(raw) || journal.error || "executor-failed"
-    };
-  }
-  if (exec === "completed") {
-    // Finished without a fileReport: await the report, do not fail,
-    // do not re-dispatch (Rev 3.2 §B-3.2.3.2).
-    return { decision: "unknown" };
-  }
-  return { decision: "unknown" }; // unknown / never-received handled below
-}
-
-async function resolveUncertainSubmission(env, executions) {
-  // Every execution of the one submit must agree; a single "unknown"
-  // holds the whole submission (reconcile-first, never guess). Manager job
-  // IDs seen in the journal are collected so a "proceed" decision can
-  // still record provider_job_id on the scene rows.
-  const managerJobIds = {};
-  let sawResubmit = false;
-  let dispatchState = "slot-claimed";
-  for (const x of executions) {
-    let journal;
-    try {
-      journal = await lookupExecution(env, x.executionId);
-    } catch {
-      return { decision: "unknown" };
-    }
-    if (journal === null) return { decision: "unknown" };
-    if (journal.absent) {
-      sawResubmit = true;
-      continue;
-    }
-    if (journal.managerJobId) managerJobIds[x.executionId] = journal.managerJobId;
-    const d = decideFromJournalState(journal);
-    if (d.decision === "failed") return d;
-    if (d.decision === "unknown") return { decision: "unknown" };
-    if (d.decision === "resubmit") sawResubmit = true;
-    if (d.decision === "proceed") {
-      if (journal.state === "provider-ack") dispatchState = "executor-accepted";
-    }
-    // "proceed" for this execution: keep checking the rest.
-  }
-  if (sawResubmit) return { decision: "resubmit" };
-  return { decision: "proceed", managerJobIds, dispatchState };
-}
-
 // ------------------------------------------------- Creation batch (D1)
 // Rev 3.2 §B-3.2.1 + Rev 3.3 §C-3.3.1 + Rev 3.4 §C-3.4.1: ONE D1 batch()
 // of exactly 2+N statements, constructed ENTIRELY before submission.
@@ -1702,6 +1816,32 @@ function buildCreationBatch(db, jobData, scenes, creationToken) {
         )
     );
   }
+  // Pull model (design v1 §3.1 step 8): one pull_queue row per job,
+  // guarded by the same creationToken check as the scene rows, so a
+  // failed batch rolls back the queue row with the rest. The row is the
+  // dispatch: the poller claims it, never the API.
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO pull_queue (job_id, state, canonical_hash, audience,
+                               claimed_by, claimed_at, lease_until,
+                               heartbeat_at, attempts, r2_key, clip_sha256,
+                               clip_bytes, error, created_at, updated_at)
+         SELECT ?, 'queued', ?, ?, NULL, NULL, NULL, NULL, 0, NULL, NULL,
+                NULL, NULL, ?, ?
+         WHERE EXISTS (SELECT 1 FROM jobs WHERE id = ?
+                       AND json_extract(data, '$.creationToken') = ?)`
+      )
+      .bind(
+        jobData.id,
+        jobData.requestIdentityHash,
+        jobData.audience || "public",
+        jobData.createdAtMs,
+        jobData.createdAtMs,
+        jobData.id,
+        creationToken
+      )
+  );
   stmts.push(
     db.prepare("SELECT id, data FROM jobs WHERE id = ?").bind(jobData.id)
   );
@@ -1735,49 +1875,6 @@ async function markJobFailed(db, jobId, sceneIndexes, reason, nowMs) {
       .bind(new Date(nowMs).toISOString(), jobId)
   );
   await db.batch(stmts);
-}
-
-// After a successful submit: job dispatchState -> "submitted" and each
-// scene's provider_job_id set (Rev 3.2 §B-3.2.2.3). One batch, both
-// transitions one-way / idempotent (dispatchState guard; provider_job_id
-// IS NULL guard). Returns true when the job transition applied.
-async function markSubmitted(db, jobId, executions) {
-  const stmts = [
-    db
-      .prepare(
-        "UPDATE jobs SET data = json_set(data, '$.dispatchState', 'submitted') WHERE id = ? AND json_extract(data, '$.dispatchState') = 'intent-recorded'"
-      )
-      .bind(jobId)
-  ];
-  for (const x of executions) {
-    stmts.push(
-      db
-        .prepare(
-          "UPDATE scenes SET provider_job_id = ? WHERE job_id = ? AND scene_index = ? AND attempt = ? AND provider_job_id IS NULL"
-        )
-        .bind(x.providerJobId, jobId, x.sceneIndex, x.attempt)
-    );
-  }
-  await db.batch(stmts);
-  // Verify by re-reading: every execution's scene row must now carry a
-  // provider_job_id. The jobs UPDATE is a no-op when dispatchState is
-  // already "submitted" (re-submit / retry paths), so its change count
-  // cannot be the success signal — the scene rows are.
-  const rows = await db
-    .prepare(
-      "SELECT scene_index, attempt, provider_job_id FROM scenes WHERE job_id = ?"
-    )
-    .bind(jobId)
-    .all();
-  const byKey = new Map();
-  for (const r of (rows && rows.results) || []) {
-    byKey.set(r.scene_index + ":" + r.attempt, r.provider_job_id);
-  }
-  return executions.every(
-    (x) =>
-      byKey.get(x.sceneIndex + ":" + x.attempt) !== null &&
-      byKey.get(x.sceneIndex + ":" + x.attempt) !== undefined
-  );
 }
 
 // Read the request body as raw bytes with the 16 KB guard and fatal UTF-8
@@ -1938,7 +2035,7 @@ async function buildStatusBody(db, job, nowMs) {
     });
   }
   const firstReady = scenes.find((s) => s.downloadUrl);
-  return {
+  const body = {
     jobId: job.id,
     status: job.status,
     engine: job.engine || "ltx-video-2b",
@@ -1957,6 +2054,32 @@ async function buildStatusBody(db, job, nowMs) {
       ? { mode: "controlled-test" }
       : {})
   };
+  // Pull model: surface the queue state when a queue row exists, so
+  // the site can show 'waiting for permit' / queue position without a
+  // second call. Best-effort; the status body stands without it.
+  try {
+    const q = await db
+      .prepare(
+        "SELECT state, attempts, error FROM pull_queue WHERE job_id = ?"
+      )
+      .bind(job.id)
+      .first();
+    if (q) {
+      body.queue = {
+        state: q.state,
+        attempts: q.attempts,
+        error: q.error || null,
+        needs_permit: job.needsPermit === true,
+        queue_position:
+          q.state === "queued"
+            ? await pullQueuePosition(db, job.id)
+            : null
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return body;
 }
 
 function capacityUnavailableBody() {
@@ -1966,225 +2089,6 @@ function capacityUnavailableBody() {
       "No video generation capacity is available right now. Please try again in a few minutes.",
     retryAfterSeconds: 120
   };
-}
-
-// Complete a dispatch after a successful /internal/submit: mark-submitted,
-// then the 202 (Rev 3.2 §B-3.2.8 — 202 after slot-claim, never before).
-async function completeDispatch(env, job, executions, submitJson, nowMs) {
-  const managerJobIds = Array.isArray(submitJson && submitJson.managerJobIds)
-    ? submitJson.managerJobIds
-    : [];
-  const execs = executions.map((x, i) => ({
-    ...x,
-    providerJobId: managerJobIds[i] !== undefined ? managerJobIds[i] : null
-  }));
-  let marked = false;
-  try {
-    marked = await markSubmitted(env.NOVA_DB, job.id, execs);
-  } catch (e) {
-    console.error("[NOVA] mark-submitted failed:", e && e.message);
-    marked = false;
-  }
-  if (!marked) {
-    // The job is dispatched; recovery (duplicate path / reconciliation)
-    // converges the record later. Never send a 202 for a job whose
-    // submitted state could not be recorded.
-    return {
-      status: 500,
-      body: {
-        jobId: job.id,
-        status: "failed",
-        message: "NOVA could not save the production job. Please try again."
-      }
-    };
-  }
-  return {
-    status: 202,
-    body: {
-      jobId: job.id,
-      status: "queued",
-      engine: "ltx-video-2b",
-      createdAt: job.createdAt,
-      expiresAt: null,
-      dispatchState:
-        submitJson && submitJson.dispatchState
-          ? submitJson.dispatchState
-          : "slot-claimed"
-    }
-  };
-}
-
-// Dispatch attempt with unknown-outcome handling (Rev 3.1 §A-3.1.2.3).
-// Returns { status, body, extraHeaders? }.
-async function attemptDispatch(env, job, executions, nowMs) {
-  const db = env.NOVA_DB;
-  const cap503 = () => ({ status: 503, body: capacityUnavailableBody() });
-  const unknown503 = () => ({
-    status: 503,
-    body: {
-      ...capacityUnavailableBody(),
-      message:
-        "The generation request could not be confirmed. Please retry with the same job ID."
-    }
-  });
-
-  const handleUnknown = async () => {
-    let resolution;
-    try {
-      resolution = await resolveUncertainSubmission(env, executions);
-    } catch {
-      resolution = { decision: "unknown" };
-    }
-    if (resolution.decision === "proceed") {
-      return completeDispatch(
-        env,
-        job,
-        executions,
-        {
-          managerJobIds: executions.map(
-            (x) => (resolution.managerJobIds || {})[x.executionId] || null
-          ),
-          dispatchState: resolution.dispatchState || "slot-claimed"
-        },
-        nowMs
-      );
-    }
-    if (resolution.decision === "resubmit") {
-      // Exactly one identical re-submit (idempotent on the execution ID).
-      let retry;
-      try {
-        retry = await submitToApi(env, job, executions, phase3ApiMode(env));
-      } catch {
-        return unknown503();
-      }
-      if (retry.status === 200 || retry.status === 202) {
-        return completeDispatch(env, job, executions, retry.json, nowMs);
-      }
-      if (retry.status === 401) {
-        console.error("[NOVA] API process rejected the Worker secret (401).");
-        return {
-          status: 500,
-          body: {
-            jobId: job.id,
-            status: "failed",
-            message: "Service unavailable. Please try again."
-          }
-        };
-      }
-      if (
-        retry.json &&
-        ["no-capacity", "no-executor", "ceiling", "storage-full"].includes(
-          retry.json.error
-        )
-      ) {
-        try {
-          await markJobFailed(
-            db,
-            job.id,
-            executions.map((x) => x.sceneIndex),
-            retry.json.error,
-            nowMs
-          );
-        } catch {
-          // compensation best-effort; the record stays intent-recorded
-        }
-        return cap503();
-      }
-      return unknown503();
-    }
-    if (resolution.decision === "failed") {
-      try {
-        await markJobFailed(
-          db,
-          job.id,
-          executions.map((x) => x.sceneIndex),
-          resolution.reason || "dispatch-failed",
-          nowMs
-        );
-      } catch {
-        // best-effort
-      }
-      return {
-        status: 500,
-        body: {
-          jobId: job.id,
-          status: "failed",
-          message: "NOVA could not start the production job. Please try again."
-        }
-      };
-    }
-    return unknown503();
-  };
-
-  let submit;
-  try {
-    submit = await submitToApi(env, job, executions, phase3ApiMode(env));
-  } catch (e) {
-    if (e && e.code === "NOT_CONFIGURED") return cap503();
-    return handleUnknown();
-  }
-  if (submit.status === 401) {
-    console.error("[NOVA] API process rejected the Worker secret (401).");
-    return {
-      status: 500,
-      body: {
-        jobId: job.id,
-        status: "failed",
-        message: "Service unavailable. Please try again."
-      }
-    };
-  }
-  if (submit.status === 200 || submit.status === 202) {
-    return completeDispatch(env, job, executions, submit.json, nowMs);
-  }
-  if (
-    submit.json &&
-    ["no-capacity", "no-executor", "ceiling", "storage-full"].includes(
-      submit.json.error
-    )
-  ) {
-    try {
-      await markJobFailed(
-        db,
-        job.id,
-        executions.map((x) => x.sceneIndex),
-        submit.json.error,
-        nowMs
-      );
-    } catch {
-      // best-effort
-    }
-    return cap503();
-  }
-  return handleUnknown();
-}
-
-// Poll a job row until its dispatchState becomes "submitted" (or the
-// budget runs out). Used by the duplicate path to tell a simultaneous
-// duplicate (the winner's dispatch is still in flight) from a retry after
-// a dead attempt (T31-01 vs T31-02, Rev 3.2 §B-3.2.1.1/§B-3.2.2.2).
-// I/O-bound polling only; returns false on a missing row or bad JSON.
-async function waitForSubmitted(db, jobId, budgetMs) {
-  const started = Date.now();
-  while (Date.now() - started < budgetMs) {
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    let row;
-    try {
-      row = await db
-        .prepare("SELECT data FROM jobs WHERE id = ?")
-        .bind(jobId)
-        .first();
-    } catch {
-      return false;
-    }
-    if (!row) return false;
-    try {
-      if (JSON.parse(row.data).dispatchState === "submitted") return true;
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 // ------------------------------------------------- POST /api/generate
@@ -2338,28 +2242,34 @@ async function handleGenerate(request, env) {
     );
   }
 
-  // No API origin (or a literal-IP origin) means no dispatch path exists:
-  // the honest 503, and NO job record is created (Rev 2 §6.1 step 1).
-  if (!apiOrigin(env) || !env.NOVA_API_SECRET) {
-    console.error("[NOVA] generate: API process origin not configured.");
+  // Pull model (design v1 §3.1 steps 5–7): the Worker no longer calls
+  // the API — there is no API origin in this model, and no job record
+  // is created until the checks below pass.
+  // (5) Licence mirror: the determination for the pinned checkpoint
+  // must be mirrored in D1, or the job would wait forever for a
+  // dispatch the VM-side licence check would refuse. 403
+  // licence-undetermined, NO job record.
+  // (6) Activation: a public request is refused (public stays 503 —
+  // no permitted provider exists for it, in either mode). A personal
+  // request is admitted with the personal flag on, or admitted as
+  // queued with needs_permit: true when the flag is off (visible on
+  // /api/status as 'waiting for permit'); the poller only dispatches
+  // it when the VM-side commissioningAuthorised() predicate passes.
+  // (7) Poller liveness is NOT a gate at enqueue: a job queued while
+  // the poller is offline waits for the poller to return (EX-PULL-1,
+  // approved). Poller state is visible on /api/capacity.
+  if (!isPersonal) {
     return respond(503, { jobId, ...capacityUnavailableBody() });
   }
-
-  // Personal capacity preflight (Rev 4.8 §4.3): before any job record is
-  // created, the Worker asks the API for a signed capacity response for
-  // the personal audience and verifies it (signature, ±5 s freshness,
-  // nonce echo, audience binding, internal consistency) through the
-  // actual Worker boundary. A failed or unverifiable preflight — or a
-  // response that does not authorise personal production — is a 503 with
-  // NO job record. The kill-switch, the flags, and the quota all flow
-  // through this check: a kill-switch-engaged API answers
-  // personalProductionAuthorised: false, so this blocks both modes.
-  if (isPersonal) {
-    const preflight = await callCapacityPreflight(env, "personal");
-    if (!preflight.ok || preflight.body.personalProductionAuthorised !== true) {
-      return respond(503, { jobId, ...capacityUnavailableBody() });
-    }
+  if (!(await licenceMirrorSatisfied(db, CHECKPOINT_SHA256))) {
+    return respond(403, {
+      jobId,
+      status: "failed",
+      error: "licence-undetermined",
+      message: "Video generation is not available right now. Please try again later."
+    });
   }
+  const needsPermit = !personalProductionActivated(env);
 
   const tokenHash = await sha256Hex(token);
   const canonical = buildCanonicalRequest(normalized);
@@ -2409,6 +2319,10 @@ async function handleGenerate(request, env) {
     jobData.ownerTokenId = verifiedOwnerTokenId;
     jobData.ownerDeliberateActVerified = true;
     jobData.nonCommercialPurpose = normalized.nonCommercialPurpose;
+    // Pull model: the flag-off job waits for a permit (the poller only
+    // dispatches it when the VM-side commissioningAuthorised() predicate
+    // passes). Stored so /api/status can show 'waiting for permit'.
+    jobData.needsPermit = needsPermit;
   }
   if (normalized.mode === "single") {
     jobData.prompt = normalized.prompt;
@@ -2427,12 +2341,6 @@ async function handleGenerate(request, env) {
     }
     throw e;
   }
-
-  const executions = normalized.scenes.map((s) => ({
-    sceneIndex: s.index,
-    attempt: 1,
-    executionId: jobId + ":scene-" + s.index + ":attempt-1"
-  }));
 
   let results;
   try {
@@ -2461,20 +2369,21 @@ async function handleGenerate(request, env) {
 
   if (parentChanges === 1) {
     // Fresh creation. Defence-in-depth assertion (Rev 3.4 §C-3.4.1.2):
-    // every scene insert must report changes = 1. It is NOT the atomicity
-    // mechanism (the PRIMARY KEY rollback is) — if it ever trips, a relied-on
-    // D1 property does not hold: do not dispatch, alert, return 500.
+    // every scene insert AND the pull_queue insert must report
+    // changes = 1. It is NOT the atomicity mechanism (the PRIMARY KEY
+    // rollback is) — if it ever trips, a relied-on D1 property does not
+    // hold: do not enqueue, alert, return 500.
     let allInserted = true;
-    for (let k = 1; k <= normalized.scenes.length; k++) {
+    for (let k = 1; k <= normalized.scenes.length + 1; k++) {
       const c =
         results[k] && results[k].meta ? results[k].meta.changes : 0;
       if (c !== 1) allInserted = false;
     }
     if (!allInserted) {
       console.error(
-        "[NOVA] creation scene-insert tripwire: jobId=" + jobId +
-          " — a scene insert reported changes != 1 after the parent insert. " +
-          "Flagged incomplete-scene-set; NOT dispatching; escalate for re-review."
+        "[NOVA] creation insert tripwire: jobId=" + jobId +
+          " — a scene or queue insert reported changes != 1 after the parent insert. " +
+          "Flagged incomplete-scene-set; NOT enqueuing; escalate for re-review."
       );
       try {
         await db
@@ -2492,8 +2401,21 @@ async function handleGenerate(request, env) {
         message: "NOVA could not save the production job. Please try again."
       });
     }
-    const out = await attemptDispatch(env, jobData, executions, nowMs);
-    return respond(out.status, out.body, out.extraHeaders);
+    // Pull model (design v1 §3.1.9): the job is queued in D1 for the VM
+    // poller; there is no dispatch call. The poller claims it, renders
+    // via the existing Kaggle executor, and posts the result. The
+    // response is 200 with the queue position and the permit state.
+    const queuePosition = await pullQueuePosition(db, jobId);
+    return respond(200, {
+      jobId,
+      status: "queued",
+      engine: "ltx-video-2b",
+      createdAt: jobData.createdAt,
+      expiresAt: null,
+      needs_permit: needsPermit,
+      queue_position: queuePosition,
+      poll_url: "/api/status?jobId=" + jobId
+    });
   }
 
   if (readBack) {
@@ -2538,49 +2460,40 @@ async function handleGenerate(request, env) {
       );
       return respond(200, await buildStatusBody(db, existing, nowMs));
     }
-    if (existing.dispatchState === "submitted") {
-      return respond(200, await buildStatusBody(db, existing, nowMs));
+    // Pull model: a duplicate with identical identity returns the
+    // existing job's status (200). There is no dispatch to wait for or
+    // recover — the queue row IS the dispatch. If the job exists but
+    // has no queue row (created before the pull model, or the row was
+    // lost), insert one when the job is not terminal so the poller can
+    // still claim it; a terminal job returns its status unchanged.
+    const queueRow = await db
+      .prepare("SELECT state FROM pull_queue WHERE job_id = ?")
+      .bind(jobId)
+      .first();
+    if (!queueRow && !PARENT_TERMINAL.has(existing.status)) {
+      try {
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO pull_queue
+               (job_id, state, canonical_hash, audience, claimed_by,
+                claimed_at, lease_until, heartbeat_at, attempts, r2_key,
+                clip_sha256, clip_bytes, error, created_at, updated_at)
+             VALUES (?, 'queued', ?, ?, NULL, NULL, NULL, NULL, 0, NULL,
+                     NULL, NULL, NULL, ?, ?)`
+          )
+          .bind(
+            jobId,
+            existing.requestIdentityHash || "",
+            existing.audience || "public",
+            nowMs,
+            nowMs
+          )
+          .run();
+      } catch {
+        // best-effort; the status body below is still the answer
+      }
     }
-    // intent-recorded + complete scene set. Two cases share this state,
-    // and the design treats them differently:
-    // (a) a SIMULTANEOUS duplicate (T31-01, Rev 3.2 §B-3.2.1.1): "The
-    // loser of a simultaneous race follows the duplicate path, never the
-    // creation path" — the existing job is returned (200) and no second
-    // manager job is created. (b) a LATER retry after the original
-    // attempt died (T31-02, Rev 3.2 §B-3.2.2.2): recovery path 1 —
-    // re-submit with the identical idempotency keys.
-    // The two are told apart by waiting, briefly and boundedly, for the
-    // in-flight dispatch to settle: the winner marks "submitted" within
-    // its submit round trip (well under a second normally). If the row
-    // becomes "submitted" during the wait, this is case (a) -> 200. If
-    // it is still "intent-recorded" after the wait, the original attempt
-    // is dead -> case (b), recovery path 1 below. The wait is I/O only
-    // (100 ms polls); a dead attempt costs the retry at most the budget.
-    const settled = await waitForSubmitted(db, jobId, 5000);
-    if (settled) {
-      const freshRow = await db
-        .prepare("SELECT id, data FROM jobs WHERE id = ?")
-        .bind(jobId)
-        .first();
-      return respond(
-        200,
-        await buildStatusBody(
-          db,
-          freshRow ? JSON.parse(freshRow.data) : existing,
-          nowMs
-        )
-      );
-    }
-    // intent-recorded + complete scene set, original attempt dead:
-    // recovery path 1 — re-submit with the identical idempotency keys
-    // (Rev 3.2 §B-3.2.2.2).
-    const retryExecutions = planIndexesFromJob(existing).map((idx) => ({
-      sceneIndex: idx,
-      attempt: 1,
-      executionId: jobId + ":scene-" + idx + ":attempt-1"
-    }));
-    const out = await attemptDispatch(env, existing, retryExecutions, nowMs);
-    return respond(out.status, out.body, out.extraHeaders);
+    return respond(200, await buildStatusBody(db, existing, nowMs));
   }
 
   // changes = 0 and no row: a limit fired. Diagnostic read only — the
@@ -2737,9 +2650,16 @@ async function handleRetry(request, env) {
     );
   }
 
-  if (!apiOrigin(env) || !env.NOVA_API_SECRET) {
-    console.error("[NOVA] retry: API process origin not configured.");
-    return respond(503, { jobId, ...capacityUnavailableBody() });
+  // Pull model: no API origin. The licence mirror still gates a retry —
+  // a retried job the VM-side licence check would refuse must not be
+  // requeued to wait forever.
+  if (!(await licenceMirrorSatisfied(db, CHECKPOINT_SHA256))) {
+    return respond(403, {
+      jobId,
+      status: "failed",
+      error: "licence-undetermined",
+      message: "Video generation is not available right now. Please try again later."
+    });
   }
 
   const jobRow = await db
@@ -2921,25 +2841,30 @@ async function handleRetry(request, env) {
     });
   }
 
-  // Dispatch the new attempt. The retry 202 gains dispatchState (§B-3.2.8).
-  const execution = { sceneIndex, attempt, executionId };
-  const out = await attemptDispatch(
-    env,
-    job,
-    [execution],
-    nowMs
-  );
-  if (out.status === 202) {
-    return respond(202, {
-      jobId,
-      sceneIndex,
-      attempt,
-      executionId,
-      status: "queued",
-      dispatchState: out.body.dispatchState || "slot-claimed"
-    });
-  }
-  return respond(out.status, out.body, out.extraHeaders);
+  // Pull model: the retry requeues the job for the poller. The queue
+  // row returns to 'queued' with a fresh claim budget (attempts reset —
+  // a deliberate user retry is a new claim cycle, not a crash), the
+  // parent status is recomputed from the new attempt row, and the
+  // response is 200 (the job is queued, not dispatched).
+  await db
+    .prepare(
+      `UPDATE pull_queue
+         SET state = 'queued', claimed_by = NULL, claimed_at = NULL,
+             lease_until = NULL, heartbeat_at = NULL, attempts = 0,
+             error = NULL, updated_at = ?
+       WHERE job_id = ?`
+    )
+    .bind(nowMs, jobId)
+    .run();
+  await db.prepare(AGGREGATE_RECOMPUTE_SQL).bind(jobId, jobId, jobId).run();
+  return respond(200, {
+    jobId,
+    sceneIndex,
+    attempt,
+    executionId,
+    status: "queued",
+    dispatchState: job.dispatchState || "intent-recorded"
+  });
 }
 
 // -------------------------------------------------- GET /api/status
@@ -3158,110 +3083,48 @@ async function handleDownload(request, env) {
     });
   }
 
-  const apiBase = apiOrigin(env);
-  const secret = env.NOVA_API_SECRET;
-  const signingSecret = env.NOVA_SIGNING_SECRET;
-  if (!apiBase || !secret || !signingSecret) {
-    console.error("[NOVA] download: API process origin not configured.");
-    return respond(503, {
-      jobId,
-      status: "failed",
-      message: "Download is temporarily unavailable."
-    });
-  }
-  const apiPath =
-    "/internal/download?jobId=" +
-    encodeURIComponent(jobId) +
-    "&executionId=" +
-    encodeURIComponent(sceneRow.execution_id);
-  const controller = new AbortController();
-  let upstream;
-  try {
-    upstream = await fetch(apiBase + apiPath, {
-      method: "GET",
-      headers: await signApiCall(secret, signingSecret, "GET", apiPath, ""),
-      signal: controller.signal
-    });
-  } catch (e) {
-    console.error("[NOVA] download fetch failed:", e && e.name);
-    return respond(502, {
-      jobId,
-      status: "failed",
-      message: "Download is temporarily unavailable."
-    });
-  }
-  if (upstream.status === 404) {
+  // Pull model (design v1 §4.3): the clip lives in R2, not on the API
+  // host. After the same auth + expiry checks, the Worker returns a
+  // short-lived presigned GET URL (15-minute expiry) as a 302 redirect,
+  // so the browser downloads directly from R2. The existing frontend
+  // keeps working unchanged: fetch() follows redirects, and a plain
+  // link navigation lands on the file. The scene row's output_ref is
+  // the R2 key; the queue row's r2_key must agree with it (defence in
+  // depth — a mismatch means the record is corrupt).
+  const queueRow = await db
+    .prepare("SELECT r2_key FROM pull_queue WHERE job_id = ?")
+    .bind(jobId)
+    .first();
+  if (!queueRow || queueRow.r2_key !== sceneRow.output_ref) {
+    console.error("[NOVA] download: queue r2_key mismatch jobId=" + jobId);
     return respond(404, {
       jobId,
       status: "failed",
       message: "NOVA could not find output for this scene."
     });
   }
-  if (upstream.status === 410) {
-    return respond(410, {
-      jobId,
-      status: "failed",
-      message: "This video expired after 24 hours."
-    });
-  }
-  if (upstream.status === 401) {
-    console.error("[NOVA] download: API process rejected the Worker secret (401).");
-    return respond(500, {
-      jobId,
-      status: "failed",
-      message: "Service unavailable. Please try again."
-    });
-  }
-  if (!upstream.ok || !upstream.body) {
-    return respond(502, {
+  const downloadUrl = await r2PresignedUrl(
+    env,
+    "GET",
+    sceneRow.output_ref,
+    PULL_DOWNLOAD_URL_TTL_SEC,
+    {
+      "response-content-disposition":
+        'attachment; filename="nova-' + jobId + "-scene-" + sceneIndex + '.mp4"'
+    }
+  );
+  if (!downloadUrl) {
+    console.error("[NOVA] download: R2 not configured.");
+    return respond(503, {
       jobId,
       status: "failed",
       message: "Download is temporarily unavailable."
     });
   }
-
-  // Stream through with a 30 s idle timeout: the timer resets on every
-  // chunk received, so a slow-but-moving 50 MB stream is not cut off.
-  let idleTimer = null;
-  const armIdle = () => {
-    if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(
-      () => controller.abort(),
-      PHASE3_DOWNLOAD_IDLE_TIMEOUT_MS
-    );
-  };
-  armIdle();
-  const stream = new ReadableStream({
-    async start(c) {
-      const reader = upstream.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          armIdle();
-          c.enqueue(value);
-        }
-        c.close();
-      } catch (e) {
-        c.error(e);
-      } finally {
-        if (idleTimer) clearTimeout(idleTimer);
-      }
-    },
-    cancel() {
-      controller.abort();
-      if (idleTimer) clearTimeout(idleTimer);
-    }
+  return new Response(null, {
+    status: 302,
+    headers: { ...headers, Location: downloadUrl }
   });
-  const outHeaders = {
-    ...headers,
-    "Content-Type": "video/mp4",
-    "Content-Disposition":
-      'attachment; filename="nova-' + jobId + "-scene-" + sceneIndex + '.mp4"'
-  };
-  const contentLength = upstream.headers.get("Content-Length");
-  if (contentLength) outHeaders["Content-Length"] = contentLength;
-  return new Response(stream, { status: 200, headers: outHeaders });
 }
 
 // ------------------------------------------------ GET /api/capacity
@@ -3316,12 +3179,10 @@ async function handleCapacity(request, env) {
       );
     }
     try {
+      // Pull model: queue depth is the number of jobs waiting for the
+      // poller in pull_queue (not the jobs-table status count).
       const row = await db
-        .prepare(
-          `SELECT COUNT(*) AS c FROM jobs
-           WHERE json_extract(data, '$.status')
-               NOT IN ('succeeded','partial_failed','failed','cancelled','expired')`
-        )
+        .prepare("SELECT COUNT(*) AS c FROM pull_queue WHERE state = 'queued'")
         .first();
       queueDepth = row ? Number(row.c) || 0 : 0;
     } catch {
@@ -3339,12 +3200,48 @@ async function handleCapacity(request, env) {
       message: "Controlled test only — this is not public generation capacity."
     });
   }
+  // Pull model (design v1 §7.3): the Worker answers capacity from its
+  // own state — no API call. Personal capacity = the personal flag is
+  // on AND the poller is alive (polled within 5 min) AND the licence
+  // mirror holds the pinned checkpoint. Public capacity never exists.
+  // The response shape is unchanged; the reason names the blocking
+  // factor when unavailable.
+  const mirror = await licenceMirrorSatisfied(db, CHECKPOINT_SHA256);
+  const alive = await pollerAlive(db, nowMs);
+  const flag = personalProductionActivated(env);
+  if (!flag) {
+    return respond(200, {
+      engine: "ltx-video-2b",
+      available: false,
+      reason: "not-activated",
+      queueDepth,
+      message: "Personal production is not activated yet."
+    });
+  }
+  if (!mirror) {
+    return respond(200, {
+      engine: "ltx-video-2b",
+      available: false,
+      reason: "licence-undetermined",
+      queueDepth,
+      message: "Video generation is not available right now. Please try again later."
+    });
+  }
+  if (!alive) {
+    return respond(200, {
+      engine: "ltx-video-2b",
+      available: false,
+      reason: "poller-offline",
+      queueDepth,
+      message: "No video generation capacity is available right now. Please try again in a few minutes."
+    });
+  }
   return respond(200, {
     engine: "ltx-video-2b",
-    available: false,
-    reason: "no-production-capacity",
+    available: true,
+    reason: "personal-production",
     queueDepth,
-    message: "No production generation capacity is authorised yet."
+    message: "Personal generation capacity is available."
   });
 }
 
@@ -4099,6 +3996,7 @@ async function handleScheduled(event, env) {
       deletedJobs: 0,
       deletedScenes: 0
     },
+    pullWatchdog: { requeued: 0, deadLettered: 0, expired: 0 },
     jobsChecked: 0,
     incompleteFlagged: 0,
     escalated: 0,
@@ -4106,6 +4004,23 @@ async function handleScheduled(event, env) {
   };
   if (!db) return { ...summary, ok: false, error: "no_database" };
   const nowMs = Date.now();
+
+  // 0. Pull-model watchdog sweep (design v1 §2.3). Pages Functions have
+  // no cron triggers, so the 5-minute cron watchdog in the design is
+  // replaced by this 15-minute reconcile sweep plus the claim-time
+  // sweep in GET /internal/jobs/next. Requeues stale claims, dead-
+  // letters at 3 attempts, expires 24 h-old queued jobs.
+  try {
+    summary.pullWatchdog = await sweepStaleClaims(db, nowMs);
+    console.log(
+      "[NOVA scheduled] pull watchdog requeued=" + summary.pullWatchdog.requeued +
+        " deadLettered=" + summary.pullWatchdog.deadLettered +
+        " expired=" + summary.pullWatchdog.expired
+    );
+  } catch (e) {
+    console.error("[NOVA scheduled] pull watchdog failed:", e && e.message);
+    summary.errors++;
+  }
 
   // 1. Retention measurement + alert (Rev 3.1 §A-3.1.4.2, Rev 3.2 §B-3.2.6).
   try {
@@ -4463,6 +4378,529 @@ async function handleCspReport(request, env) {
   return new Response(null, { status: 204, headers });
 }
 
+// ------------------------------------------- Pull model: poller API
+// Design v1 §3.2/§3.3/§7.2. The VM poller is the only caller of
+// /internal/jobs/*; it authenticates with the SEPARATE poller secret
+// (verifyPollerAuth — never the owner token, never the API secret).
+
+// GET /internal/jobs/next — long-poll claim (design §3.2).
+// The poller holds the connection up to 30 s (hold query param,
+// default 30 s, max 30 s), re-checking every 2 s. A claim is a single
+// atomic UPDATE...RETURNING (claimNextJob). The presigned PUT URL is
+// minted only AFTER a claim succeeds, so a claim never strands a job
+// without an upload path; R2 must be configured or the call fails
+// closed (503 r2-unavailable) with no claim taken. A stale-claim sweep
+// runs at claim time (the Pages cron cannot exist — see
+// handleScheduled). The poller must poll at most once per 5 s per
+// poller id (429 above it). 204 when nothing is queued after the hold.
+async function handlePullNext(request, env) {
+  const respond = (status, data, extra) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Content-Type-Options": "nosniff",
+        ...(extra || {})
+      }
+    });
+  if (request.method !== "GET") {
+    return respond(405, { error: "method_not_allowed" });
+  }
+  const auth = await verifyPollerAuth(request, env, "");
+  if (!auth.ok) {
+    console.error("[NOVA] pull next: poller auth failed step=" + auth.step);
+    return respond(401, { error: "unauthorised" });
+  }
+  const db = env.NOVA_DB;
+  if (!db) return respond(500, { error: "no_database" });
+  const nowMs = Date.now();
+
+  // Minimum poll interval (design §3.2): 429 + 60 s backoff above
+  // 1 poll per 5 s per poller id. Read from the heartbeat row.
+  try {
+    const last = await db
+      .prepare("SELECT last_poll_at FROM poller_heartbeat WHERE poller_id = ?")
+      .bind(PULL_POLLER_ID)
+      .first();
+    if (last && nowMs - last.last_poll_at < PULL_POLLER_MIN_INTERVAL_MS) {
+      return respond(
+        429,
+        { error: "poll_too_fast", message: "Poll at most once per 5 seconds." },
+        { "Retry-After": "60" }
+      );
+    }
+  } catch {
+    // A heartbeat read failure never blocks a claim.
+  }
+
+  // R2 must be configured before any claim (fail closed, no claim).
+  if (!r2Endpoint(env)) {
+    console.error("[NOVA] pull next: R2 not configured.");
+    return respond(503, { error: "r2-unavailable" });
+  }
+
+  const url = new URL(request.url);
+  const holdRaw = Number(url.searchParams.get("hold") || PULL_POLL_HOLD_MS_DEFAULT);
+  const holdMs = Number.isFinite(holdRaw)
+    ? Math.min(PULL_POLL_HOLD_MS_MAX, Math.max(0, holdRaw))
+    : PULL_POLL_HOLD_MS_DEFAULT;
+  const deadline = Date.now() + holdMs;
+
+  // Claim-time watchdog sweep (the second trigger — the first is the
+  // 15-minute reconcile sweep in handleScheduled).
+  try {
+    await sweepStaleClaims(db, nowMs);
+  } catch {
+    // best-effort; a sweep failure never blocks a claim
+  }
+
+  let claimed = null;
+  while (true) {
+    claimed = await claimNextJob(db, PULL_POLLER_ID, Date.now());
+    if (claimed) break;
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(PULL_POLL_RECHECK_MS, deadline - Date.now()))
+    );
+    if (Date.now() >= deadline) break;
+  }
+  // Stamp the heartbeat on every call, including 204s.
+  try {
+    await db
+      .prepare(
+        `INSERT INTO poller_heartbeat (poller_id, last_poll_at, last_job_id)
+         VALUES (?, ?, ?)
+         ON CONFLICT(poller_id) DO UPDATE
+           SET last_poll_at = excluded.last_poll_at,
+               last_job_id = COALESCE(excluded.last_job_id, poller_heartbeat.last_job_id)`
+      )
+      .bind(PULL_POLLER_ID, Date.now(), claimed ? claimed.job_id : null)
+      .run();
+  } catch {
+    // best-effort
+  }
+  if (!claimed) {
+    return new Response(null, { status: 204 });
+  }
+
+  // Load the job record + the latest attempt per scene index (a retry
+  // renders its newest attempt, not attempt 1).
+  const jobRow = await db
+    .prepare("SELECT id, data FROM jobs WHERE id = ?")
+    .bind(claimed.job_id)
+    .first();
+  if (!jobRow) {
+    // The queue row exists but the job record does not — corrupt state.
+    // Release the claim so the watchdog can requeue it, and fail closed.
+    await db
+      .prepare(
+        "UPDATE pull_queue SET state = 'queued', claimed_by = NULL, claimed_at = NULL, lease_until = NULL, heartbeat_at = NULL, updated_at = ? WHERE job_id = ? AND state = 'claimed'"
+      )
+      .bind(Date.now(), claimed.job_id)
+      .run();
+    return respond(500, { error: "job_record_missing" });
+  }
+  const jobRecord = JSON.parse(jobRow.data);
+  const attemptRows = await db
+    .prepare(
+      "SELECT scene_index, MAX(attempt) AS attempt FROM scenes WHERE job_id = ? GROUP BY scene_index"
+    )
+    .bind(claimed.job_id)
+    .all();
+  const latestAttempts = new Map();
+  for (const r of (attemptRows && attemptRows.results) || []) {
+    latestAttempts.set(r.scene_index, r.attempt);
+  }
+  const plan =
+    jobRecord.mode === "single"
+      ? [{ index: 0, prompt: jobRecord.prompt }]
+      : Array.isArray(jobRecord.scenes)
+        ? jobRecord.scenes
+        : [];
+  const scenes = plan.map((s) => ({
+    index: s.index,
+    prompt: s.prompt,
+    attempt: latestAttempts.get(s.index) || 1
+  }));
+
+  const r2Key = "jobs/" + claimed.job_id + "/clip.mp4";
+  const uploadUrl = await r2PresignedUrl(
+    env,
+    "PUT",
+    r2Key,
+    PULL_UPLOAD_URL_TTL_SEC
+  );
+  if (!uploadUrl) {
+    // R2 vanished between the pre-check and the mint: release the claim.
+    await db
+      .prepare(
+        "UPDATE pull_queue SET state = 'queued', claimed_by = NULL, claimed_at = NULL, lease_until = NULL, heartbeat_at = NULL, updated_at = ? WHERE job_id = ? AND state = 'claimed'"
+      )
+      .bind(Date.now(), claimed.job_id)
+      .run();
+    return respond(503, { error: "r2-unavailable" });
+  }
+  return respond(200, {
+    job: {
+      job_id: claimed.job_id,
+      canonical_hash: claimed.canonical_hash,
+      audience: jobRecord.audience || "personal",
+      mode: jobRecord.mode,
+      prompt: jobRecord.mode === "single" ? jobRecord.prompt : undefined,
+      scenes,
+      frames: jobRecord.frames || 121,
+      resolution: jobRecord.resolution || "1024x576",
+      fps: jobRecord.fps || 24,
+      checkpoint_sha256: CHECKPOINT_SHA256
+    },
+    lease_until: Date.now() + PULL_LEASE_MS,
+    heartbeat_interval_ms: PULL_HEARTBEAT_MS,
+    upload_url: uploadUrl,
+    upload_expires_at: Date.now() + PULL_UPLOAD_URL_TTL_SEC * 1000
+  });
+}
+
+// POST /internal/jobs/:id/result — poller result + heartbeat
+// (design §3.3). States: rendering (heartbeat, extends the lease),
+// done (clip verified in R2, then the job completes), failed (the job
+// fails). The claimed_by poller must match the caller, else 409. A
+// terminal queue row (done/failed/dead) accepts no further result.
+async function handlePullResult(request, env, jobId) {
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  if (request.method !== "POST") {
+    return respond(405, { error: "method_not_allowed" });
+  }
+  if (!validJobId(jobId)) {
+    return respond(400, { error: "invalid_job_id" });
+  }
+  const raw = await readRawBody(request);
+  if (raw.error) {
+    return respond(raw.error.status, { error: raw.error.message });
+  }
+  const auth = await verifyPollerAuth(request, env, raw.text);
+  if (!auth.ok) {
+    console.error("[NOVA] pull result: poller auth failed step=" + auth.step);
+    return respond(401, { error: "unauthorised" });
+  }
+  let parsed;
+  try {
+    parsed = parseStrictJson(raw.text);
+  } catch {
+    return respond(400, { error: "invalid_json" });
+  }
+  const body = parsed.value;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return respond(400, { error: "invalid_body" });
+  }
+  const state = body.state;
+  if (state !== "rendering" && state !== "done" && state !== "failed") {
+    return respond(400, { error: "invalid_state" });
+  }
+  const db = env.NOVA_DB;
+  if (!db) return respond(500, { error: "no_database" });
+  const nowMs = Date.now();
+
+  const queueRow = await db
+    .prepare(
+      "SELECT job_id, state, claimed_by, attempts, r2_key FROM pull_queue WHERE job_id = ?"
+    )
+    .bind(jobId)
+    .first();
+  if (!queueRow) {
+    return respond(404, { error: "unknown_job" });
+  }
+  if (PULL_QUEUE_TERMINAL.has(queueRow.state)) {
+    return respond(409, { error: "already_terminal", state: queueRow.state });
+  }
+  if (queueRow.state !== "claimed" && queueRow.state !== "rendering") {
+    return respond(409, { error: "not_claimed", state: queueRow.state });
+  }
+  if (queueRow.claimed_by !== PULL_POLLER_ID) {
+    return respond(409, { error: "claimed_by_other" });
+  }
+
+  if (state === "rendering") {
+    // Heartbeat: extend the lease by a full 15 minutes from now.
+    await db
+      .prepare(
+        `UPDATE pull_queue
+           SET state = 'rendering', heartbeat_at = ?, lease_until = ?,
+               updated_at = ?
+         WHERE job_id = ? AND state IN ('claimed', 'rendering')`
+      )
+      .bind(nowMs, nowMs + PULL_LEASE_MS, nowMs, jobId)
+      .run();
+    return respond(200, { job_id: jobId, state: "rendering", lease_until: nowMs + PULL_LEASE_MS });
+  }
+
+  if (state === "failed") {
+    const reason =
+      typeof body.error === "string" && body.error.length > 0
+        ? body.error
+        : "render-failed";
+    const idxRows = await db
+      .prepare("SELECT DISTINCT scene_index FROM scenes WHERE job_id = ?")
+      .bind(jobId)
+      .all();
+    const indexes = ((idxRows && idxRows.results) || []).map(
+      (x) => x.scene_index
+    );
+    await markJobFailed(db, jobId, indexes, reason, nowMs);
+    await db
+      .prepare(
+        "UPDATE pull_queue SET state = 'failed', error = ?, updated_at = ? WHERE job_id = ?"
+      )
+      .bind(reason, nowMs, jobId)
+      .run();
+    return respond(200, { job_id: jobId, state: "failed" });
+  }
+
+  // state === "done": verify the clip in R2 BEFORE marking anything.
+  // The poller attests the sha256 it uploaded; the Worker checks the
+  // object exists and the stored x-amz-meta-sha256 matches. A mismatch
+  // or a missing object is 409 clip-mismatch — the job stays claimed
+  // for the poller to fix or the watchdog to requeue.
+  const r2Key = "jobs/" + jobId + "/clip.mp4";
+  const clipSha =
+    typeof body.clip_sha256 === "string" ? body.clip_sha256 : "";
+  const clipBytes =
+    typeof body.clip_bytes === "number" ? body.clip_bytes : null;
+  if (!/^[0-9a-f]{64}$/i.test(clipSha)) {
+    return respond(400, { error: "invalid_clip_sha256" });
+  }
+  if (clipBytes !== null && (!Number.isInteger(clipBytes) || clipBytes <= 0 || clipBytes > PULL_MAX_CLIP_BYTES)) {
+    return respond(400, { error: "invalid_clip_bytes" });
+  }
+  let head;
+  try {
+    head = await r2HeadObject(env, r2Key);
+  } catch (e) {
+    console.error("[NOVA] pull result: R2 HEAD failed:", e && e.message);
+    return respond(502, { error: "clip_verification_failed" });
+  }
+  if (!head.exists) {
+    return respond(409, { error: "clip-mismatch", detail: "clip not found in R2" });
+  }
+  if (head.sha256 === null || head.sha256.toLowerCase() !== clipSha.toLowerCase()) {
+    return respond(409, { error: "clip-mismatch", detail: "sha256 mismatch" });
+  }
+  if (clipBytes !== null && head.contentLength !== null && head.contentLength !== clipBytes) {
+    return respond(409, { error: "clip-mismatch", detail: "byte length mismatch" });
+  }
+  const expiresAt = nowMs + 24 * 60 * 60 * 1000;
+  const sceneRows = await db
+    .prepare("SELECT scene_index, MAX(attempt) AS attempt FROM scenes WHERE job_id = ? GROUP BY scene_index")
+    .bind(jobId)
+    .all();
+  const stmts = [];
+  for (const r of (sceneRows && sceneRows.results) || []) {
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE scenes SET status = 'succeeded', output_ref = ?, expires_at = ?, updated_at = ?
+           WHERE job_id = ? AND scene_index = ? AND attempt = ?`
+        )
+        .bind(r2Key, expiresAt, nowMs, jobId, r.scene_index, r.attempt)
+    );
+  }
+  stmts.push(db.prepare(AGGREGATE_RECOMPUTE_SQL).bind(jobId, jobId, jobId));
+  await db.batch(stmts);
+  await db
+    .prepare(
+      `UPDATE pull_queue
+         SET state = 'done', r2_key = ?, clip_sha256 = ?, clip_bytes = ?,
+             error = NULL, updated_at = ?
+       WHERE job_id = ?`
+    )
+    .bind(r2Key, clipSha.toLowerCase(), clipBytes, nowMs, jobId)
+    .run();
+  return respond(200, {
+    job_id: jobId,
+    state: "done",
+    expires_at: expiresAt
+  });
+}
+
+// POST /internal/licence-record — operator records a licence
+// determination mirror (design v1 §7.2). Auth is the same two-secret
+// internal auth as POST /internal/d1-apply (the API-side operator
+// secret), NOT the poller secret and NOT the owner token. The mirror is
+// a fail-fast copy only; the authoritative record is the VM-side file.
+// An existing determination_id is refused without force: true, and a
+// forced overwrite writes an audit line to the Worker log.
+async function handleLicenceRecord(request, env) {
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  if (request.method !== "POST") {
+    return respond(405, { error: "method_not_allowed" });
+  }
+  const raw = await readRawBody(request);
+  if (raw.error) {
+    return respond(raw.error.status, { error: raw.error.message });
+  }
+  const auth = await verifyInternalAuth(request, env, raw.text);
+  if (!auth.ok) {
+    console.error("[NOVA] licence-record: internal auth failed step=" + auth.step);
+    return respond(401, { error: "unauthorised" });
+  }
+  let parsed;
+  try {
+    parsed = parseStrictJson(raw.text);
+  } catch {
+    return respond(400, { error: "invalid_json" });
+  }
+  const body = parsed.value;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return respond(400, { error: "invalid_body" });
+  }
+  const determinationId =
+    typeof body.determination_id === "string" ? body.determination_id : "";
+  const kind = typeof body.kind === "string" ? body.kind : "";
+  const licenceSha =
+    typeof body.licence_text_sha256 === "string" ? body.licence_text_sha256 : "";
+  const checkpointSha =
+    typeof body.checkpoint_sha256 === "string" ? body.checkpoint_sha256 : "";
+  const determinedAt =
+    typeof body.determined_at === "string" ? body.determined_at : "";
+  if (
+    determinationId.length === 0 ||
+    kind !== "owner-determination" ||
+    !/^[0-9a-f]{64}$/i.test(licenceSha) ||
+    !/^[0-9a-f]{64}$/i.test(checkpointSha) ||
+    !Number.isFinite(Date.parse(determinedAt))
+  ) {
+    return respond(400, { error: "invalid_body" });
+  }
+  const db = env.NOVA_DB;
+  if (!db) return respond(500, { error: "no_database" });
+  const nowMs = Date.now();
+  const existing = await db
+    .prepare("SELECT determination_id FROM licence_mirror WHERE determination_id = ?")
+    .bind(determinationId)
+    .first();
+  if (existing && body.force !== true) {
+    return respond(409, {
+      error: "already_recorded",
+      message: "determination_id already recorded; pass force: true to overwrite."
+    });
+  }
+  if (existing) {
+    console.log(
+      "[NOVA] licence-mirror OVERWRITE determination_id=" + determinationId +
+        " checkpoint_sha256=" + checkpointSha
+    );
+    await db
+      .prepare(
+        `UPDATE licence_mirror
+           SET kind = ?, licence_text_sha256 = ?, checkpoint_sha256 = ?,
+               determined_at = ?, evidence_ref = ?, recorded_at = ?,
+               recorded_by = 'operator'
+         WHERE determination_id = ?`
+      )
+      .bind(
+        kind,
+        licenceSha.toLowerCase(),
+        checkpointSha.toLowerCase(),
+        determinedAt,
+        typeof body.evidence_ref === "string" ? body.evidence_ref : null,
+        nowMs,
+        determinationId
+      )
+      .run();
+  } else {
+    await db
+      .prepare(
+        `INSERT INTO licence_mirror
+           (determination_id, kind, licence_text_sha256, checkpoint_sha256,
+            determined_at, evidence_ref, recorded_at, recorded_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'operator')`
+      )
+      .bind(
+        determinationId,
+        kind,
+        licenceSha.toLowerCase(),
+        checkpointSha.toLowerCase(),
+        determinedAt,
+        typeof body.evidence_ref === "string" ? body.evidence_ref : null,
+        nowMs
+      )
+      .run();
+  }
+  return respond(200, { recorded: true, determination_id: determinationId });
+}
+
+// POST /internal/r2-delete — storage-runner R2 backstop (design §4.4).
+// Auth is the same two-secret internal auth as POST /internal/d1-apply
+// (the API-side operator secret), NOT the poller secret and NOT the
+// owner token. The VM holds no R2 credentials, so the runner asks the
+// Worker to delete. The key is restricted to the pull-model clip shape
+// jobs/<job_id>/clip.mp4 — this endpoint can never delete an arbitrary
+// bucket object. Deleting an absent object is a success (already gone).
+async function handleR2Delete(request, env) {
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  if (request.method !== "POST") {
+    return respond(405, { error: "method_not_allowed" });
+  }
+  const raw = await readRawBody(request);
+  if (raw.error) {
+    return respond(raw.error.status, { error: raw.error.message });
+  }
+  const auth = await verifyInternalAuth(request, env, raw.text);
+  if (!auth.ok) {
+    console.error("[NOVA] r2-delete: internal auth failed step=" + auth.step);
+    return respond(401, { error: "unauthorised" });
+  }
+  let parsed;
+  try {
+    parsed = parseStrictJson(raw.text);
+  } catch {
+    return respond(400, { error: "invalid_json" });
+  }
+  const body = parsed.value;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return respond(400, { error: "invalid_body" });
+  }
+  const key = typeof body.key === "string" ? body.key : "";
+  const m = key.match(/^jobs\/([^/]+)\/clip\.mp4$/);
+  if (!m || !validJobId(m[1])) {
+    return respond(400, { error: "invalid_key" });
+  }
+  if (!r2Endpoint(env)) {
+    return respond(503, { error: "r2-unavailable" });
+  }
+  let out;
+  try {
+    out = await r2DeleteObject(env, key);
+  } catch (err) {
+    console.error("[NOVA] r2-delete: R2 DELETE failed:", err && err.message);
+    return respond(502, { error: "r2-delete-failed" });
+  }
+  if (out.error) {
+    return respond(503, { error: "r2-unavailable" });
+  }
+  return respond(200, { deleted: out.deleted, absent: !!out.absent, key });
+}
+
 // --------------------------------------------------------------- Router
 // /api/* goes to the NOVA handlers; everything else serves the
 // static assets, exactly as the Pages static hosting did before.
@@ -4505,6 +4943,22 @@ export default {
     }
     if (url.pathname === "/internal/reconcile") {
       return handleReconcile(request, env);
+    }
+    // Pull model (design v1 §3.2/§3.3/§7.2): the VM poller API.
+    if (url.pathname === "/internal/jobs/next") {
+      return handlePullNext(request, env);
+    }
+    const pullResultMatch = url.pathname.match(
+      /^\/internal\/jobs\/([^/]+)\/result$/
+    );
+    if (pullResultMatch) {
+      return handlePullResult(request, env, decodeURIComponent(pullResultMatch[1]));
+    }
+    if (url.pathname === "/internal/licence-record") {
+      return handleLicenceRecord(request, env);
+    }
+    if (url.pathname === "/internal/r2-delete") {
+      return handleR2Delete(request, env);
     }
     if (url.pathname === "/api/csp-report") {
       return handleCspReport(request, env);

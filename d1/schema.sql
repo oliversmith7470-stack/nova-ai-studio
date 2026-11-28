@@ -77,3 +77,67 @@ CREATE TABLE IF NOT EXISTS d1_apply_requests (
   result_json TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+
+-- pull_queue: Worker-pull model (design v1, 28 Nov 2026). One row per job
+-- that the Worker has enqueued for the VM poller. The job payload stays
+-- in `jobs.data`; this table holds only coordination state. The claim is
+-- a single atomic UPDATE...RETURNING (oldest queued job). States:
+-- queued | claimed | rendering | done | failed | dead. Terminal states
+-- (done/failed/dead) have no transition out, except the deliberate
+-- /api/retry requeue (failed -> queued, a user action, not a poller or
+-- watchdog transition). The watchdog (handleScheduled + claim-time sweep)
+-- requeues stale claims (heartbeat > 15 min, attempts < 3), dead-letters
+-- at attempts >= 3, and expires queued jobs older than 24 h as failed
+-- 'permit-never-issued'.
+CREATE TABLE IF NOT EXISTS pull_queue (
+  job_id         TEXT PRIMARY KEY,
+  state          TEXT NOT NULL,
+  canonical_hash TEXT NOT NULL,
+  audience       TEXT NOT NULL,
+  claimed_by     TEXT,
+  claimed_at     INTEGER,
+  lease_until    INTEGER,
+  heartbeat_at   INTEGER,
+  attempts       INTEGER NOT NULL DEFAULT 0,
+  r2_key         TEXT,
+  clip_sha256    TEXT,
+  clip_bytes     INTEGER,
+  error          TEXT,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pull_queue_state_created
+  ON pull_queue (state, created_at);
+CREATE INDEX IF NOT EXISTS idx_pull_queue_lease
+  ON pull_queue (state, lease_until);
+
+-- licence_mirror: Worker-side mirror of the licence determination
+-- (pull-model design v1 §7.2). The authoritative record stays the
+-- VM-side file /etc/nova-api/licence-determination.json; the mirror
+-- exists only so the Worker can fail fast at enqueue (403
+-- licence-undetermined) instead of letting the job wait forever. One
+-- row per determination_id; the operator endpoint
+-- POST /internal/licence-record refuses to overwrite without
+-- force: true + a new audit entry. If the mirror and the VM file
+-- disagree, the dispatch-time VM-file check governs.
+CREATE TABLE IF NOT EXISTS licence_mirror (
+  determination_id   TEXT PRIMARY KEY,
+  kind               TEXT NOT NULL,
+  licence_text_sha256 TEXT NOT NULL,
+  checkpoint_sha256  TEXT NOT NULL,
+  determined_at      TEXT NOT NULL,
+  evidence_ref       TEXT,
+  recorded_at        INTEGER NOT NULL,
+  recorded_by        TEXT NOT NULL
+);
+
+-- poller_heartbeat: last-poll stamp per poller id, written by the Worker
+-- on every GET /internal/jobs/next call (including 204s). The public
+-- capacity endpoint reads it for poller liveness (last poll < 5 min).
+-- One row per poller; the design authorises exactly one poller
+-- ("poller-1").
+CREATE TABLE IF NOT EXISTS poller_heartbeat (
+  poller_id    TEXT PRIMARY KEY,
+  last_poll_at INTEGER NOT NULL,
+  last_job_id  TEXT
+);

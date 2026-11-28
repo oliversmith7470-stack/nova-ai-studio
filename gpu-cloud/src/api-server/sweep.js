@@ -72,6 +72,13 @@ function dayKey(nowMs) {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
+// Pull-model clip key jobs/<job_id>/clip.mp4 -> the job id (or null).
+function r2JobIdFromKey(key) {
+  if (typeof key !== 'string') return null;
+  const m = key.match(/^jobs\/([^/]+)\/clip\.mp4$/);
+  return m ? m[1] : null;
+}
+
 export class SweepRunner {
   constructor({
     manager,
@@ -121,13 +128,13 @@ export class SweepRunner {
     return `${namespace}/${objectId}`;
   }
 
-  _writeIntent(namespace, objectId) {
+  _writeIntent(namespace, objectId, components = ['refs', 'chunks', 'index']) {
     const key = this._intentKey(namespace, objectId);
     const intent = {
       type: 'deletion-intent',
       objectId,
       namespace,
-      components: ['refs', 'chunks', 'index'],
+      components,
       state: 'pending',
       startedAt: this.now(),
       completedAt: null,
@@ -191,11 +198,21 @@ export class SweepRunner {
         break;
       }
       try {
-        await this._deleteObjectComponents(intent.namespace, intent.objectId, report);
-        this._incrementDailyCounter(this.now(), 1);
-        report.objectsDeleted += 1;
-        report.resumedIntents += 1;
-        await this._markExpiredForObject(intent.namespace, intent.objectId, report);
+        if (intent.namespace === 'r2') {
+          // Pull-model clip (design §4.4 backstop): the R2 object is
+          // the only component; the job id is embedded in the key.
+          await this._deleteR2Object(intent.objectId);
+          this._incrementDailyCounter(this.now(), 1);
+          report.r2ObjectsDeleted += 1;
+          report.resumedIntents += 1;
+          await this._markExpiredR2Scenes(r2JobIdFromKey(intent.objectId), undefined, report);
+        } else {
+          await this._deleteObjectComponents(intent.namespace, intent.objectId, report);
+          this._incrementDailyCounter(this.now(), 1);
+          report.objectsDeleted += 1;
+          report.resumedIntents += 1;
+          await this._markExpiredForObject(intent.namespace, intent.objectId, report);
+        }
       } catch (err) {
         // Crash mid-deletion: intent stays pending; resume next run.
         report.errors.push(`resume ${intent.namespace}/${intent.objectId}: ${err && err.message ? err.message : err}`);
@@ -226,6 +243,111 @@ export class SweepRunner {
     else report.markExpiredPending += 1;
   }
 
+  // -- R2 backstop (pull model, design §4.4) -----------------------------
+  //
+  // The R2 lifecycle rule is the PRIMARY deleter for pull-model clips
+  // (1-day expiry). This is the backstop for an object whose expiry the
+  // lifecycle rule missed: the sweep lists expired scenes via the
+  // existing list-expired-scenes op, and for each pull-model clip key
+  // (output_ref = jobs/<job_id>/clip.mp4) asks the Worker to delete the
+  // R2 object (the VM holds no R2 credentials). One deleted object is
+  // one O-23 cleanup operation, subject to the same daily ceiling and
+  // the same deletion-intent crash-resume as local objects. The D1
+  // scene rows are marked expired after the object is gone, so the
+  // record reflects the deletion. A clip key is per-JOB (all scenes of
+  // a job share one output_ref), so the backstop dedups by key and
+  // marks every scene of the job expired in one mutation.
+
+  _isR2ClipKey(ref) {
+    return typeof ref === 'string'
+      && /^jobs\/nova-job-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/clip\.mp4$/i.test(ref);
+  }
+
+  // Delete one R2 object via the Worker (idempotent: an absent object
+  // is a success). Writes the deletion intent first (namespace 'r2')
+  // and completes it after; a throw leaves the intent pending for
+  // resume. Returns the Worker's { deleted, absent }.
+  async _deleteR2Object(key) {
+    const intentKey = this._intentKey('r2', key);
+    let intent = this.apiState.state.deletionIntents[intentKey];
+    if (!intent) intent = this._writeIntent('r2', key, ['r2-object']);
+    if (intent.state === 'completed') return { deleted: false, absent: true };
+    const res = await this.d1Client.r2Delete(key);
+    this._completeIntent('r2', key);
+    return res;
+  }
+
+  // Mark a pull-model job's succeeded scenes expired in D1. When
+  // sceneIndexes is not given (crash-resume path, which only has the
+  // key), the scene list is read first. Counts into the same
+  // markExpiredIssued / markExpiredPending report fields as the local
+  // path. A missing dispatch (no D1 apply path) skips silently.
+  async _markExpiredR2Scenes(jobId, sceneIndexes, report) {
+    if (!jobId || !this.dispatch) return;
+    let indexes = sceneIndexes;
+    if (!Array.isArray(indexes)) {
+      try {
+        const scenes = await this.d1Client.listScenes(jobId);
+        indexes = (scenes || [])
+          .filter((s) => s.status === 'succeeded')
+          .map((s) => s.scene_index);
+      } catch {
+        return;
+      }
+    }
+    if (!indexes || indexes.length === 0) return;
+    const res = await this.dispatch._applyD1([{
+      type: 'mark-expired', jobId, sceneIndexes: indexes,
+    }]);
+    if (res.ok) report.markExpiredIssued += 1;
+    else report.markExpiredPending += 1;
+  }
+
+  // The R2 backstop step: expired pull-model clips, oldest expiry
+  // first. Runs inside runSweep after the local expired-objects loop.
+  async _runR2Backstop(nowMs, report) {
+    let expired;
+    try {
+      expired = await this.d1Client.listExpiredScenes();
+    } catch (err) {
+      report.errors.push(`r2 backstop list: ${err && err.message ? err.message : err}`);
+      return;
+    }
+    // Dedup by clip key (one object per job); the op already orders by
+    // expires_at ASC, so the first row per key is the oldest.
+    const byKey = new Map();
+    for (const scene of expired || []) {
+      if (!this._isR2ClipKey(scene.output_ref)) continue;
+      if (!byKey.has(scene.output_ref)) {
+        byKey.set(scene.output_ref, { key: scene.output_ref, jobId: scene.job_id, sceneIndexes: [], expiresAt: scene.expires_at });
+      }
+      byKey.get(scene.output_ref).sceneIndexes.push(scene.scene_index);
+    }
+    let remaining = 0;
+    const keys = [...byKey.values()];
+    for (let i = 0; i < keys.length; i++) {
+      if (this.dailyCount(nowMs) >= CLEANUP_DAILY_CEILING) {
+        report.deferredAtCeiling = true;
+        remaining = keys.length - i;
+        break;
+      }
+      const entry = keys[i];
+      try {
+        await this._deleteR2Object(entry.key);
+        this._incrementDailyCounter(nowMs, 1);
+        report.r2ObjectsDeleted += 1;
+        await this._markExpiredR2Scenes(entry.jobId, entry.sceneIndexes, report);
+      } catch (err) {
+        report.errors.push(`r2 delete ${entry.key}: ${err && err.message ? err.message : err}`);
+        break;
+      }
+    }
+    if (report.deferredAtCeiling && remaining > 0) {
+      const oldest = keys.length > 0 ? keys[0].expiresAt : null;
+      this._recordBreach(report, 'ceiling', remaining, oldest);
+    }
+  }
+
   // -- the sweep -----------------------------------------------------------
 
   async runSweep({ reason = 'interval' } = {}) {
@@ -234,6 +356,7 @@ export class SweepRunner {
       at: nowMs,
       reason,
       objectsDeleted: 0,
+      r2ObjectsDeleted: 0,
       refsDeleted: 0,
       tempFilesDeleted: 0,
       rateLimitRowsDeleted: 0,
@@ -319,6 +442,11 @@ export class SweepRunner {
       const oldest = expired.length > 0 ? expired[0].expiresAt : null;
       this._recordBreach(report, 'ceiling', remaining, oldest);
     }
+
+    // R2 backstop (pull model, design §4.4): expired pull-model clips
+    // whose 1-day lifecycle deletion was missed. Same O-23 ceiling
+    // and deletion-intent rules as the local loop above.
+    await this._runR2Backstop(nowMs, report);
 
     // Temp files older than 1 hour (§16.3), each one cleanup operation.
     await this._sweepTempFiles(nowMs, report);

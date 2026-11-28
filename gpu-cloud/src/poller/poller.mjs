@@ -1,0 +1,828 @@
+// NOVA AI Studio — VM job poller (pull model, design v1 §5).
+//
+// Long-polls the Worker's GET /internal/jobs/next, claims a job,
+// dispatches it through the EXISTING LTX Kaggle executor, uploads the
+// rendered clip to R2 via the claim's presigned PUT, and posts the
+// result to POST /internal/jobs/:id/result. One poller, one job, one
+// GPU session — it never holds more than one job at a time.
+//
+// Authorisation boundary: the WORKER is the boundary (owner-token gate
+// at enqueue). Before dispatch the poller enforces, in order:
+//   1. claim sanity (canonical hash is 64-hex, audience personal,
+//      checkpoint is the pinned CHECKPOINT_SHA256, mode single/plan,
+//      at least one scene);
+//   2. credential-pattern scan of the job + scene prompts
+//      (data-guard scanCredentialPatterns — no credential-like text is
+//      ever pushed to Kaggle);
+//   3. the VM-side licence file (licenceSatisfiedFor — authoritative;
+//      the Worker's mirror is fail-fast only);
+//   4. the commissioning permit (commissioningAuthorised on the
+//      CLAIMED canonical hash — the operator issues a permit for the
+//      hash the enqueue response returned).
+// The poller calls executor.submit() directly, NOT executor.start():
+// start() requires a server-generated personal attestation that only
+// the API's (now disabled) submit path could mint. The four checks
+// above are the pull-model replacement for that boundary, and are
+// documented here rather than silently bypassed.
+//
+// Requeue-after-crash is safe because the kernel slug is deterministic:
+// the executor job id is derived from the Worker job id + scene index
+// (executorJobId), so a re-claim after a crash resumes the SAME kernel
+// (transport.exists) instead of pushing a second one. A permit is
+// consumed exactly once per job, before the first scene's push, in the
+// same serialised section as that push (the poller is single-threaded,
+// so this is by construction).
+//
+// The API-side ~45-minute job timeout is NOT carried over — the claim
+// lease (15 min) + 5-minute heartbeat replaces it. The 12-hour Kaggle
+// backstop stays. A permit that is not issued yet is waited for (with
+// heartbeats) for at most one lease from the claim; then the poller
+// stops heartbeating and lets the watchdog requeue the job — it never
+// fails a job for a missing permit, because a permit may be issued
+// later.
+//
+// Multi-scene jobs render one kernel per scene; the scene MP4s are
+// concatenated with ffmpeg (same codec/fps from the same pipeline, so
+// -c copy is safe) into the single job clip the Worker expects at
+// jobs/<job_id>/clip.mp4. A single-scene job uploads its MP4 directly.
+//
+// Secrets: the poller secret pair (NOVA_POLLER_SECRET /
+// NOVA_POLLER_SIGNING_SECRET) arrives from the environment (the systemd
+// unit's EnvironmentFile) or from the .env file next to the config.
+// They are never logged. The Kaggle credential is the host's own
+// (~/.kaggle/kaggle.json for the nova-api user) — the poller refuses to
+// start without it. The VM never holds R2 credentials: the clip upload
+// uses the claim's presigned PUT URL only.
+//
+// Usage: node poller.mjs --config /home/hatch/nova-poller/config.json
+//   [--secret-env /home/hatch/nova-poller/poller-secret.env]
+
+import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+import { signApiCall } from '../api-server/auth.js';
+import { ApiStateStore } from '../api-server/state-store.js';
+import { licenceSatisfiedFor } from '../api-server/licence.js';
+import {
+  commissioningAuthorised,
+  consumeCommissioningPermit,
+} from '../api-server/commissioning.js';
+import { CHECKPOINT_SHA256 } from '../phase6/config.js';
+import { DEFAULT_JOB_BUDGET_HOURS } from '../api-server/per-origin-ledger.js';
+import { LtxKaggleExecutor } from '../engines/ltx-executor.js';
+import { kernelSlug } from '../kaggle-executor.js';
+import {
+  KaggleCliTransport,
+  kaggleCredentialPresent,
+} from '../kaggle-transport.js';
+import { getStagingManifest, LTX_MODEL_ID } from '../staging.js';
+import { scanCredentialPatterns } from '../data-guard.js';
+
+const execFileAsync = promisify(execFile);
+
+export const POLLER_KEY_ID = 'poller-v1';
+export const POLLER_ID = 'poller-1';
+export const MAX_CLIP_BYTES = 500 * 1024 * 1024; // Worker cap (design §3.3)
+export const KAGGLE_POLL_INTERVAL_MS = 60_000; // CLI is rate-limited
+export const KERNEL_BACKSTOP_MS = 12 * 3600 * 1000; // Kaggle GPU session limit
+export const PERMIT_WAIT_MARGIN_MS = 60_000; // stop heartbeating this far before lease end
+
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// -- deterministic executor job id ---------------------------------------
+//
+// executorJobId(jobId, sceneIndex) is `job_` + the SHA-256 of
+// "<jobId>:<sceneIndex>" laid out as a uuid (8-4-4-4-12). kernelSlug()
+// keeps the first two groups, so the kernel slug is
+// `job-<hash8>-<hash4>` — deterministic per (job, scene), unique across
+// scenes of one job and across jobs. A re-claim after a crash recomputes
+// the same id and resumes the same kernel. The derivation is documented
+// here so the operator can find a job's kernel on Kaggle from the job id.
+export function executorJobId(jobId, sceneIndex) {
+  const hex = createHash('sha256').update(`${jobId}:${sceneIndex}`).digest('hex');
+  return `job_${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+export function kernelIdFor(kaggleUsername, jobId, sceneIndex) {
+  return `${kaggleUsername}/nova-gpu-cloud-${kernelSlug(executorJobId(jobId, sceneIndex))}`;
+}
+
+// -- config ---------------------------------------------------------------
+
+export function defaultConfigDir() {
+  return path.join(os.homedir(), 'nova-poller');
+}
+
+// The design's exact config fields (§5.2), plus the optional paths the
+// poller needs (all defaulting into the config's directory, so the home
+// dir stays self-contained). workerOrigin must be an https URL with a
+// hostname — a literal IP is rejected (Rev 3 §C-1.7, same rule as the
+// D1 client). A malformed config refuses to start (fail closed).
+export function loadConfig(configPath) {
+  const raw = fs.readFileSync(configPath, 'utf8');
+  let cfg;
+  try {
+    cfg = JSON.parse(raw);
+  } catch {
+    throw new Error(`poller config is not valid JSON: ${configPath}`);
+  }
+  const fail = (msg) => { throw new Error(`poller config: ${msg}`); };
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) fail('must be a JSON object');
+  let origin;
+  try {
+    origin = new URL(cfg.workerOrigin);
+  } catch {
+    fail('workerOrigin must be a URL');
+  }
+  if (origin.protocol !== 'https:') fail('workerOrigin must be https');
+  if (!origin.hostname || /^\d+\.\d+\.\d+\.\d+$/.test(origin.hostname)) {
+    fail('workerOrigin must be a hostname, not an IP');
+  }
+  if (cfg.pollerId !== POLLER_ID) fail(`pollerId must be ${POLLER_ID}`);
+  const num = (name, min, max) => {
+    const v = cfg[name];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < min || (max !== undefined && v > max)) {
+      fail(`${name} must be a number in [${min}, ${max ?? '∞'})`);
+    }
+    return v;
+  };
+  const config = {
+    workerOrigin: origin.origin,
+    pollerId: cfg.pollerId,
+    pollHoldMs: num('pollHoldMs', 0, 30000),
+    pollRecheckMs: num('pollRecheckMs', 100),
+    heartbeatIntervalMs: num('heartbeatIntervalMs', 1000),
+    leaseMs: num('leaseMs', 1000),
+    clientTimeoutMs: num('clientTimeoutMs', 1000),
+    kaggleUsername: typeof cfg.kaggleUsername === 'string' && cfg.kaggleUsername.length > 0
+      ? cfg.kaggleUsername
+      : fail('kaggleUsername must be a non-empty string'),
+    kaggleBin: typeof cfg.kaggleBin === 'string' && cfg.kaggleBin.length > 0 ? cfg.kaggleBin : 'kaggle',
+    ffprobeBin: typeof cfg.ffprobeBin === 'string' && cfg.ffprobeBin.length > 0 ? cfg.ffprobeBin : 'ffprobe',
+    ffmpegBin: typeof cfg.ffmpegBin === 'string' && cfg.ffmpegBin.length > 0 ? cfg.ffmpegBin : 'ffmpeg',
+  };
+  if (config.clientTimeoutMs <= config.pollHoldMs) {
+    fail('clientTimeoutMs must exceed pollHoldMs (a normal hold must return, not time out)');
+  }
+  const dir = path.dirname(path.resolve(configPath));
+  config.dir = dir;
+  config.packageDir = typeof cfg.packageDir === 'string' && cfg.packageDir.length > 0
+    ? cfg.packageDir : path.join(dir, 'packages');
+  config.outputRoot = typeof cfg.outputRoot === 'string' && cfg.outputRoot.length > 0
+    ? cfg.outputRoot : path.join(dir, 'kaggle-output');
+  config.statePath = typeof cfg.statePath === 'string' && cfg.statePath.length > 0
+    ? cfg.statePath : path.join(dir, 'poller-state.json');
+  config.healthPath = typeof cfg.healthPath === 'string' && cfg.healthPath.length > 0
+    ? cfg.healthPath : path.join(dir, 'poller-health.json');
+  if (typeof cfg.licenceDeterminationPath === 'string' && cfg.licenceDeterminationPath.length > 0) {
+    config.licenceDeterminationPath = cfg.licenceDeterminationPath;
+  }
+  if (typeof cfg.commissioningPermitPath === 'string' && cfg.commissioningPermitPath.length > 0) {
+    config.commissioningPermitPath = cfg.commissioningPermitPath;
+  }
+  return config;
+}
+
+// The poller secret pair: environment first (the systemd unit's
+// EnvironmentFile), else the .env file next to the config (operator /
+// manual runs). Returns { transportSecret, signingSecret }. Never logs
+// a value. Throws when either is missing (fail closed).
+export function loadSecrets({ env = process.env, secretEnvPath = null } = {}) {
+  let transportSecret = env.NOVA_POLLER_SECRET;
+  let signingSecret = env.NOVA_POLLER_SIGNING_SECRET;
+  if ((!transportSecret || !signingSecret) && secretEnvPath) {
+    try {
+      const text = fs.readFileSync(secretEnvPath, 'utf8');
+      for (const line of text.split('\n')) {
+        const m = line.match(/^\s*(NOVA_POLLER_SECRET|NOVA_POLLER_SIGNING_SECRET)\s*=\s*(.+?)\s*$/);
+        if (!m) continue;
+        if (m[1] === 'NOVA_POLLER_SECRET' && !transportSecret) transportSecret = m[2];
+        if (m[1] === 'NOVA_POLLER_SIGNING_SECRET' && !signingSecret) signingSecret = m[2];
+      }
+    } catch {
+      // No file (or unreadable): fall through to the missing-secret error.
+    }
+  }
+  if (typeof transportSecret !== 'string' || transportSecret.length === 0
+    || typeof signingSecret !== 'string' || signingSecret.length === 0) {
+    throw new Error('poller secret missing: NOVA_POLLER_SECRET and NOVA_POLLER_SIGNING_SECRET are required (environment or poller-secret.env)');
+  }
+  return { transportSecret, signingSecret };
+}
+
+// -- clip validation -------------------------------------------------------
+
+// Validate a rendered clip with ffprobe (phone-playback law: the probe
+// must quote pix_fmt explicitly). Returns { ok: true, pixFmt, duration,
+// codec } or { ok: false, reason }. Throws only on an ffprobe spawn
+// failure (missing binary — a configuration error, not a bad clip).
+export async function validateClip(clipPath, { ffprobeBin = 'ffprobe', execImpl = execFileAsync } = {}) {
+  let out;
+  try {
+    out = await execImpl(ffprobeBin, [
+      '-v', 'error',
+      '-select_streams', 'v:0',
+      '-show_entries', 'stream=codec_name,pix_fmt,width,height',
+      '-show_entries', 'format=duration',
+      '-of', 'json',
+      clipPath,
+    ], { timeout: 30_000, maxBuffer: 1024 * 1024 });
+  } catch (err) {
+    return { ok: false, reason: `ffprobe failed: ${err?.message ?? err}` };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(String(out.stdout ?? ''));
+  } catch {
+    return { ok: false, reason: 'ffprobe output unparseable' };
+  }
+  const stream = (parsed.streams || [])[0];
+  if (!stream) return { ok: false, reason: 'no video stream' };
+  if (stream.pix_fmt !== 'yuv420p') {
+    return { ok: false, reason: `pix_fmt is ${stream.pix_fmt ?? 'unknown'}, not yuv420p` };
+  }
+  const duration = Number(parsed.format?.duration ?? 0);
+  if (!Number.isFinite(duration) || duration <= 0) {
+    return { ok: false, reason: 'duration missing or zero' };
+  }
+  return { ok: true, pixFmt: stream.pix_fmt, duration, codec: stream.codec_name ?? null };
+}
+
+// Concatenate per-scene MP4s (same codec/fps from the same pipeline) into
+// one job clip with ffmpeg -c copy. Throws on failure.
+export async function concatenateClips(clipPaths, outPath, { ffmpegBin = 'ffmpeg', execImpl = execFileAsync } = {}) {
+  const listPath = `${outPath}.concat.txt`;
+  const list = clipPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n') + '\n';
+  fs.writeFileSync(listPath, list);
+  try {
+    await execImpl(ffmpegBin, [
+      '-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', outPath,
+    ], { timeout: 600_000, maxBuffer: 1024 * 1024 });
+  } finally {
+    try { fs.rmSync(listPath, { force: true }); } catch { /* best-effort */ }
+  }
+  return outPath;
+}
+
+// -- the poller ------------------------------------------------------------
+
+export class PollerFatalError extends Error {}
+
+export class Poller {
+  constructor({
+    config,
+    secrets,
+    apiState,
+    executor,
+    transport,
+    fetchImpl = fetch,
+    sleepImpl = sleep,
+    nowImpl = () => Date.now(),
+    log = (level, event, detail) => {
+      const ts = new Date().toISOString();
+      console.log(`${ts} ${level} ${event}${detail ? ' ' + detail : ''}`);
+    },
+    validateClipImpl = validateClip,
+    concatenateClipsImpl = concatenateClips,
+  } = {}) {
+    if (!config) throw new Error('Poller requires config');
+    if (!secrets || !secrets.transportSecret || !secrets.signingSecret) {
+      throw new Error('Poller requires the poller secret pair');
+    }
+    if (!apiState) throw new Error('Poller requires apiState');
+    if (!executor) throw new Error('Poller requires executor');
+    if (!transport) throw new Error('Poller requires transport');
+    this.config = config;
+    this.secrets = secrets;
+    this.apiState = apiState;
+    this.executor = executor;
+    this.transport = transport;
+    this.fetchImpl = fetchImpl;
+    this.sleepImpl = sleepImpl;
+    this.now = nowImpl;
+    this.log = log;
+    this.validateClipImpl = validateClipImpl;
+    this.concatenateClipsImpl = concatenateClipsImpl;
+    this.stopped = false;
+    this.consecutive401s = 0;
+    this.backoffMs = 5000;
+    this.lastJobId = null;
+  }
+
+  stop() {
+    this.stopped = true;
+  }
+
+  // Signed headers for a Worker call. The transport secret goes in
+  // X-NOVA-API-SECRET (the Worker's verifyTwoSecretRequest reads that
+  // header for both the API and poller secret sets); the poller key id
+  // + poller id distinguish the secret set. `path` must include the
+  // query string — the Worker signs over pathname + search.
+  signedHeaders(method, path, bodyText) {
+    const headers = signApiCall(
+      this.secrets.transportSecret,
+      this.secrets.signingSecret,
+      method,
+      path,
+      bodyText,
+    );
+    headers['X-NOVA-POLLER-KEY-ID'] = POLLER_KEY_ID;
+    headers['X-NOVA-POLLER-ID'] = this.config.pollerId;
+    return headers;
+  }
+
+  async workerCall(method, path, bodyObj) {
+    const bodyText = bodyObj === undefined ? '' : JSON.stringify(bodyObj);
+    const res = await this.fetchImpl(this.config.workerOrigin + path, {
+      method,
+      headers: this.signedHeaders(method, path, bodyText),
+      body: method === 'GET' ? undefined : bodyText,
+      signal: AbortSignal.timeout(this.config.clientTimeoutMs),
+    });
+    return res;
+  }
+
+  writeHealth(status) {
+    const record = {
+      status,
+      lastPollAt: new Date(this.now()).toISOString(),
+      lastJobId: this.lastJobId,
+    };
+    try {
+      const tmp = `${this.config.healthPath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + '\n');
+      fs.renameSync(tmp, this.config.healthPath);
+    } catch (err) {
+      this.log('warn', 'health-write-failed', String(err?.message ?? err));
+    }
+  }
+
+  // One poll. Returns { status: 'none' } (204), { status: 'job', claim }
+  // (200), or { status: 'backoff', ms } (429/503/network — the caller
+  // sleeps). A 401 is counted; three consecutive 401s throw
+  // PollerFatalError (credential error — systemd bounds the restart).
+  async pollOnce() {
+    const path = `/internal/jobs/next?hold=${this.config.pollHoldMs}`;
+    let res;
+    try {
+      res = await this.workerCall('GET', path);
+    } catch (err) {
+      this.log('warn', 'poll-network-error', String(err?.message ?? err));
+      return { status: 'backoff', ms: this.backoffMs };
+    }
+    this.writeHealth('polling');
+    if (res.status === 204) {
+      this.consecutive401s = 0;
+      this.backoffMs = 5000;
+      return { status: 'none' };
+    }
+    if (res.status === 200) {
+      this.consecutive401s = 0;
+      this.backoffMs = 5000;
+      const claim = await res.json();
+      return { status: 'job', claim };
+    }
+    if (res.status === 401) {
+      this.consecutive401s += 1;
+      this.log('error', 'poll-401', `consecutive=${this.consecutive401s}`);
+      if (this.consecutive401s >= 3) {
+        throw new PollerFatalError('poller auth failed 3 times consecutively (credential error)');
+      }
+      return { status: 'backoff', ms: 60_000 };
+    }
+    if (res.status === 429) {
+      this.log('warn', 'poll-429', 'polling too fast, backing off 60s');
+      return { status: 'backoff', ms: 60_000 };
+    }
+    if (res.status === 503) {
+      this.log('warn', 'poll-503', 'Worker unavailable, backing off');
+      return { status: 'backoff', ms: this.backoffMs };
+    }
+    this.log('warn', 'poll-unexpected-status', `status=${res.status}`);
+    return { status: 'backoff', ms: this.backoffMs };
+  }
+
+  // The poll loop. Runs until stop() is called or a fatal error throws.
+  async run() {
+    this.log('info', 'poller-started', `worker=${this.config.workerOrigin} poller=${this.config.pollerId}`);
+    while (!this.stopped) {
+      let out;
+      try {
+        out = await this.pollOnce();
+      } catch (err) {
+        if (err instanceof PollerFatalError) throw err;
+        this.log('warn', 'poll-threw', String(err?.message ?? err));
+        out = { status: 'backoff', ms: this.backoffMs };
+      }
+      if (out.status === 'backoff') {
+        await this.sleepImpl(out.ms);
+        this.backoffMs = Math.min(this.backoffMs * 3, 60_000);
+        continue;
+      }
+      if (out.status === 'none') continue;
+      // A claimed job: process it to a terminal state before polling
+      // again (one poller, one job, one GPU session).
+      try {
+        await this.processClaim(out.claim);
+      } catch (err) {
+        this.log('error', 'process-claim-threw', String(err?.message ?? err));
+      }
+    }
+    this.log('info', 'poller-stopped', '');
+    this.writeHealth('stopped');
+  }
+
+  async postResult(jobId, body) {
+    const res = await this.workerCall('POST', `/internal/jobs/${jobId}/result`, body);
+    if (res.status !== 200) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`POST result ${body.state} for ${jobId} returned ${res.status}: ${text.slice(0, 200)}`);
+    }
+    return res.json();
+  }
+
+  async heartbeat(jobId, kaggleKernel = null) {
+    const body = { state: 'rendering' };
+    if (kaggleKernel) body.kaggle_kernel = kaggleKernel;
+    try {
+      const res = await this.postResult(jobId, body);
+      return res.lease_until ?? null;
+    } catch (err) {
+      this.log('warn', 'heartbeat-failed', `job=${jobId} ${err?.message ?? err}`);
+      return null;
+    }
+  }
+
+  // Verify a claim before any dispatch. Returns { ok: true } or
+  // { ok: false, reason }. The canonical hash cannot be recomputed
+  // from the claim (the original submit body is not in it) — the check
+  // is that it is a well-formed hash AND that a live permit binds
+  // exactly this hash (the permit check below). A malformed hash is a
+  // fail (the job's record is corrupt).
+  verifyClaim(claim) {
+    const job = claim?.job;
+    if (!job || typeof job !== 'object') return { ok: false, reason: 'invalid-claim' };
+    if (typeof job.job_id !== 'string' || job.job_id.length === 0) {
+      return { ok: false, reason: 'invalid-claim' };
+    }
+    if (typeof job.canonical_hash !== 'string' || !SHA256_RE.test(job.canonical_hash)) {
+      return { ok: false, reason: 'hash-mismatch' };
+    }
+    if (job.audience !== 'personal') return { ok: false, reason: 'invalid-claim' };
+    if (job.checkpoint_sha256 !== CHECKPOINT_SHA256) {
+      return { ok: false, reason: 'licence-undetermined' };
+    }
+    if (job.mode !== 'single' && job.mode !== 'plan') {
+      return { ok: false, reason: 'invalid-claim' };
+    }
+    if (!Array.isArray(job.scenes) || job.scenes.length === 0) {
+      return { ok: false, reason: 'invalid-claim' };
+    }
+    for (const scene of job.scenes) {
+      if (typeof scene?.prompt !== 'string' || scene.prompt.length === 0) {
+        return { ok: false, reason: 'invalid-claim' };
+      }
+    }
+    return { ok: true };
+  }
+
+  // Credential-pattern scan of the job + scene prompts. Returns the
+  // matching pattern NAME (never the matched text) or null.
+  scanClaim(claim) {
+    const job = claim.job;
+    const texts = [];
+    if (typeof job.prompt === 'string') texts.push(job.prompt);
+    for (const scene of job.scenes) texts.push(scene.prompt);
+    for (const text of texts) {
+      const hit = scanCredentialPatterns(text);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  // Wait for a permit for this job's hash, heartbeating every
+  // heartbeatIntervalMs. Returns { ok: true, permit } when a live
+  // permit authorises the job, or { ok: false, reason } when the wait
+  // runs out (the caller stops heartbeating and lets the watchdog
+  // requeue — a permit may be issued later, so the job is never
+  // failed for this). The wait is bounded to one lease from the claim.
+  async waitForPermit(claim, claimedAtMs) {
+    const job = claim.job;
+    const deadline = claimedAtMs + this.config.leaseMs - PERMIT_WAIT_MARGIN_MS;
+    for (;;) {
+      const auth = commissioningAuthorised(this.apiState, {
+        jobCanonicalHash: job.canonical_hash,
+        origin: 'nova',
+        keyId: 'worker',
+        personalActivated: false,
+        activationValid: true,
+        checkpointSha256: CHECKPOINT_SHA256,
+        jobHours: DEFAULT_JOB_BUDGET_HOURS,
+        nowMs: this.now(),
+      });
+      if (auth.ok) return { ok: true, permit: auth.permit };
+      if (this.now() >= deadline || this.stopped) {
+        return { ok: false, reason: auth.reason };
+      }
+      this.log('info', 'permit-wait', `job=${job.job_id} reason=${auth.reason}`);
+      await this.heartbeat(job.job_id);
+      const remaining = deadline - this.now();
+      await this.sleepImpl(Math.min(this.config.heartbeatIntervalMs, Math.max(0, remaining)));
+    }
+  }
+
+  // Process one claimed job to a terminal Worker state (done/failed),
+  // or leave it claimed (permit not yet issued) for the watchdog.
+  async processClaim(claim) {
+    const job = claim.job;
+    const jobId = job?.job_id ?? 'unknown';
+    this.lastJobId = jobId;
+    this.writeHealth('processing');
+    const claimedAtMs = this.now();
+    this.log('info', 'claim', `job=${jobId} scenes=${Array.isArray(job?.scenes) ? job.scenes.length : 0}`);
+
+    // 1. Claim sanity.
+    const verified = this.verifyClaim(claim);
+    if (!verified.ok) {
+      this.log('error', 'claim-rejected', `job=${jobId} reason=${verified.reason}`);
+      await this.postResult(jobId, { state: 'failed', error: verified.reason });
+      return;
+    }
+    // 2. Credential-pattern scan (no credential-like text to Kaggle).
+    const patternHit = this.scanClaim(claim);
+    if (patternHit) {
+      this.log('error', 'claim-rejected', `job=${jobId} reason=credential-pattern:${patternHit}`);
+      await this.postResult(jobId, { state: 'failed', error: 'credential-pattern' });
+      return;
+    }
+    // 3. VM-side licence file (authoritative; the Worker's mirror is
+    // fail-fast only).
+    if (!licenceSatisfiedFor(this.apiState, CHECKPOINT_SHA256)) {
+      this.log('error', 'claim-rejected', `job=${jobId} reason=licence-undetermined`);
+      await this.postResult(jobId, { state: 'failed', error: 'licence-undetermined' });
+      return;
+    }
+    // 4. Commissioning permit (binds the claimed canonical hash). A
+    // missing permit is waited for, never a failure.
+    const permitRes = await this.waitForPermit(claim, claimedAtMs);
+    if (!permitRes.ok) {
+      this.log('warn', 'permit-wait-expired', `job=${jobId} reason=${permitRes.reason} (leaving claimed for the watchdog)`);
+      return;
+    }
+    const permit = permitRes.permit;
+    // Consume the permit exactly once per job, before the first push.
+    const consumed = consumeCommissioningPermit(this.apiState, permit.permit_id, {
+      jobId,
+      nowMs: this.now(),
+    });
+    if (!consumed.ok) {
+      this.log('error', 'permit-consume-failed', `job=${jobId} reason=${consumed.reason}`);
+      await this.postResult(jobId, { state: 'failed', error: 'permit-consume-failed' });
+      return;
+    }
+    this.log('info', 'permit-consumed', `job=${jobId} permit=${permit.permit_id}`);
+
+    // 5. Render each scene (resume-or-push per scene), then assemble
+    // the job clip and upload it.
+    const manifest = getStagingManifest(LTX_MODEL_ID, 'official');
+    const sceneClips = [];
+    try {
+      for (const scene of job.scenes) {
+        const clipPath = await this.dispatchScene(claim, scene, manifest);
+        sceneClips.push(clipPath);
+        if (this.stopped) {
+          this.log('warn', 'stop-requested-mid-job', `job=${jobId} (leaving claimed for the watchdog)`);
+          return;
+        }
+      }
+    } catch (err) {
+      this.log('error', 'scene-failed', `job=${jobId} ${err?.message ?? err}`);
+      await this.postResult(jobId, { state: 'failed', error: String(err?.message ?? err).slice(0, 200) });
+      return;
+    }
+    // Assemble (multi-scene) + validate + upload + done.
+    try {
+      fs.mkdirSync(this.config.outputRoot, { recursive: true });
+      const jobClip = sceneClips.length === 1
+        ? sceneClips[0]
+        : await this.concatenateClipsImpl(sceneClips, path.join(this.config.outputRoot, `${jobId}.clip.mp4`), {
+          ffmpegBin: this.config.ffmpegBin,
+        });
+      const check = await this.validateClipImpl(jobClip, { ffprobeBin: this.config.ffprobeBin });
+      if (!check.ok) {
+        this.log('error', 'clip-validation-failed', `job=${jobId} reason=${check.reason}`);
+        await this.postResult(jobId, { state: 'failed', error: 'clip-validation-failed' });
+        return;
+      }
+      const stat = fs.statSync(jobClip);
+      if (stat.size > MAX_CLIP_BYTES) {
+        this.log('error', 'clip-too-large', `job=${jobId} bytes=${stat.size}`);
+        await this.postResult(jobId, { state: 'failed', error: 'clip-too-large' });
+        return;
+      }
+      const { sha256, bytes } = await this.uploadClip(jobClip, claim.upload_url);
+      this.log('info', 'clip-uploaded', `job=${jobId} bytes=${bytes} sha256=${sha256.slice(0, 12)}…`);
+      await this.postResult(jobId, { state: 'done', clip_sha256: sha256, clip_bytes: bytes });
+      this.log('info', 'job-done', `job=${jobId}`);
+    } catch (err) {
+      this.log('error', 'upload-or-done-failed', `job=${jobId} ${err?.message ?? err}`);
+      await this.postResult(jobId, { state: 'failed', error: String(err?.message ?? err).slice(0, 200) });
+    }
+  }
+
+  // Dispatch one scene: resume the existing kernel when it is already
+  // on Kaggle, else push a new one; then poll to a terminal state and
+  // retrieve the clip. Returns the local clip path. Throws on failure
+  // (the caller fails the job).
+  async dispatchScene(claim, scene, manifest) {
+    const job = claim.job;
+    const jobId = job.job_id;
+    const execId = executorJobId(jobId, scene.index);
+    const kernelId = kernelIdFor(this.config.kaggleUsername, jobId, scene.index);
+    let pushed = false;
+    // Resume-before-push: an existing kernel is resumed, never pushed
+    // twice. exists() throws on a transient failure — the poller does
+    // NOT push then (a second kernel is the failure to avoid); the
+    // scene fails and the watchdog requeues the job.
+    let exists;
+    try {
+      exists = await this.transport.exists(kernelId);
+    } catch (err) {
+      throw new Error(`kernel existence check failed for ${kernelId}: ${err?.message ?? err}`);
+    }
+    if (!exists) {
+      const execJob = {
+        id: execId,
+        modelId: LTX_MODEL_ID,
+        prompt: scene.prompt,
+        params: {
+          audience: 'personal',
+          jobId,
+          sceneIndex: scene.index,
+          attempt: scene.attempt ?? 1,
+        },
+      };
+      const submission = await this.executor.submit(execJob, manifest);
+      pushed = true;
+      this.log('info', 'kernel-pushed', `job=${jobId} scene=${scene.index} kernel=${submission.kernelId ?? kernelId}`);
+    } else {
+      this.log('info', 'kernel-resumed', `job=${jobId} scene=${scene.index} kernel=${kernelId}`);
+    }
+    void pushed;
+    // Heartbeat once the kernel is known (pushed or resumed) so the
+    // lease extends past the queue wait.
+    await this.heartbeat(jobId, kernelId);
+    // Poll to a terminal state (60 s interval, 12 h backstop).
+    const startedAt = this.now();
+    let lastHeartbeatAt = this.now();
+    for (;;) {
+      if (this.stopped) throw new Error('stop-requested');
+      if (this.now() - startedAt > KERNEL_BACKSTOP_MS) {
+        throw new Error('poll-timeout: no terminal status after 12h');
+      }
+      const st = await this.transport.status(kernelId);
+      if (st.state === 'complete') break;
+      if (st.state === 'error') {
+        throw new Error(`kaggle-kernel-error: ${st.error ?? 'kernel failed'}`);
+      }
+      // Heartbeat every 5 min while the kernel queues/renders.
+      if (this.now() - lastHeartbeatAt >= this.config.heartbeatIntervalMs) {
+        await this.heartbeat(jobId, kernelId);
+        lastHeartbeatAt = this.now();
+      }
+      await this.sleepImpl(KAGGLE_POLL_INTERVAL_MS);
+    }
+    // Retrieve the clip: the transport downloads the kernel output and
+    // returns the report; the MP4 sits in the same output dir.
+    const report = await this.transport.output(kernelId);
+    void report;
+    const outDir = path.join(
+      this.config.outputRoot,
+      kernelId.replace(/[^A-Za-z0-9_.-]/g, '_'),
+    );
+    const mp4s = fs.existsSync(outDir)
+      ? fs.readdirSync(outDir).filter((f) => f.toLowerCase().endsWith('.mp4')).sort()
+      : [];
+    if (mp4s.length === 0) {
+      throw new Error(`kaggle kernels output for ${kernelId} contains no MP4`);
+    }
+    const clipPath = path.join(outDir, mp4s[0]);
+    const check = await this.validateClipImpl(clipPath, { ffprobeBin: this.config.ffprobeBin });
+    if (!check.ok) {
+      throw new Error(`scene clip validation failed: ${check.reason}`);
+    }
+    this.log('info', 'scene-complete', `job=${jobId} scene=${scene.index} clip=${clipPath} pix_fmt=${check.pixFmt} duration=${check.duration}s`);
+    return clipPath;
+  }
+
+  // Upload the job clip to the claim's presigned PUT URL. Streams the
+  // file (never loads a 500 MB clip into RAM) and returns
+  // { sha256, bytes }. The x-amz-meta-sha256 header is what the Worker
+  // verifies at `done` — it must match the uploaded bytes exactly.
+  async uploadClip(clipPath, uploadUrl) {
+    const hash = createHash('sha256');
+    const bytes = await new Promise((resolve, reject) => {
+      let n = 0;
+      const stream = fs.createReadStream(clipPath);
+      stream.on('data', (chunk) => { hash.update(chunk); n += chunk.length; });
+      stream.on('end', () => resolve(n));
+      stream.on('error', reject);
+    });
+    const sha256 = hash.digest('hex');
+    const res = await this.fetchImpl(uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'video/mp4',
+        'x-amz-meta-sha256': sha256,
+      },
+      body: fs.createReadStream(clipPath),
+      duplex: 'half',
+      signal: AbortSignal.timeout(this.config.clientTimeoutMs * 4),
+    });
+    if (res.status !== 200 && res.status !== 204) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`R2 upload failed: ${res.status} ${text.slice(0, 200)}`);
+    }
+    return { sha256, bytes };
+  }
+}
+
+// -- entry point -----------------------------------------------------------
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--config' && argv[i + 1]) out.config = argv[++i];
+    else if (argv[i] === '--secret-env' && argv[i + 1]) out.secretEnv = argv[++i];
+  }
+  return out;
+}
+
+export async function main(argv = process.argv.slice(2), deps = {}) {
+  const args = parseArgs(argv);
+  const configPath = args.config ?? path.join(defaultConfigDir(), 'config.json');
+  const config = loadConfig(configPath);
+  const secretEnvPath = args.secretEnv ?? path.join(config.dir, 'poller-secret.env');
+  const secrets = loadSecrets({ secretEnvPath });
+  // The poller owns its ApiStateStore (commissioning-permit consumed
+  // markers live here — the API no longer consumes permits for Worker
+  // jobs, so this store is the sole marker writer). The licence +
+  // permit FILES are shared with the API (same /etc paths by default).
+  const apiState = new ApiStateStore(config.statePath);
+  if (config.licenceDeterminationPath) {
+    apiState.licenceDeterminationPath = config.licenceDeterminationPath;
+  }
+  if (config.commissioningPermitPath) {
+    apiState.commissioningPermitPath = config.commissioningPermitPath;
+  }
+  // Fail closed without the Kaggle credential (the operator places it
+  // by hand; the unit stays failed until then and the alert fires).
+  const env = deps.env ?? process.env;
+  const home = deps.home ?? os.homedir();
+  if (!kaggleCredentialPresent({ env, home })) {
+    console.error('[poller] FATAL: Kaggle credential not present on this host (KAGGLE_USERNAME + KAGGLE_KEY, or ~/.kaggle/kaggle.json) — refusing to start');
+    process.exitCode = 1;
+    return;
+  }
+  const transport = deps.transport ?? new KaggleCliTransport({
+    kaggleBin: config.kaggleBin,
+    env,
+    home,
+    outputRoot: config.outputRoot,
+  });
+  const executor = deps.executor ?? new LtxKaggleExecutor({
+    packageDir: config.packageDir,
+    transport,
+    kaggleUsername: config.kaggleUsername,
+  });
+  const poller = new Poller({
+    config, secrets, apiState, executor, transport,
+    fetchImpl: deps.fetchImpl,
+    sleepImpl: deps.sleepImpl,
+    nowImpl: deps.nowImpl,
+    log: deps.log,
+  });
+  const stop = () => poller.stop();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    await poller.run();
+  } catch (err) {
+    console.error(`[poller] FATAL: ${err?.message ?? err}`);
+    process.exitCode = 1;
+  }
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  main().catch((err) => {
+    console.error(`[poller] FATAL: ${err?.message ?? err}`);
+    process.exitCode = 1;
+  });
+}
