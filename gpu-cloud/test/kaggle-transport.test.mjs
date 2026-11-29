@@ -9,7 +9,7 @@ import path from 'node:path';
 import { mkdtemp, rm, readFile, writeFile, mkdir, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
-import { KaggleCliTransport, kaggleCredentialPresent } from '../src/kaggle-transport.js';
+import { KaggleCliTransport, kaggleCredentialPresent, kaggleUsername } from '../src/kaggle-transport.js';
 
 const FAKE_ENV = {
   ...process.env,
@@ -34,9 +34,22 @@ case "$1 $2" in
       "status-error") echo "KernelWorkerStatus.ERROR" ;;
       "status-garbage") echo "something entirely unparseable" ;;
       "status-not-found") echo "404: kernel not found" >&2; exit 1 ;;
+      "status-cannot-access"|"cannot-access-list-empty"|"cannot-access-list-present"|"cannot-access-list-fail"|"cannot-access-list-garbage"|"cannot-access-other-owner") echo "Cannot access kernel '$3' (Permission 'kernels.get' was denied). The most likely cause is a wrong kernel slug. The benchmark_task_slug returned by get_benchmark_leaderboard differs from the actual kernel slug — use the slug from the notebook URL (kaggle.com/code/owner/KERNEL-SLUG), not from the leaderboard. It can also occur if the notebook is private." >&2; exit 1 ;;
+      "status-auth-fail") echo "401 Unauthorized — invalid Kaggle API credentials. Please set KAGGLE_USERNAME and KAGGLE_KEY, or place kaggle.json in ~/.kaggle/." >&2; exit 1 ;;
+      "status-permission-generic") echo "Permission denied while accessing the kernel API." >&2; exit 1 ;;
+      "status-net-fail") echo "Connection error: failed to connect to www.kaggle.com" >&2; exit 1 ;;
       *) echo "KernelWorkerStatus.COMPLETE" ;;
     esac
     exit 0
+    ;;
+  "kernels list")
+    case "$STUB_MODE" in
+      "cannot-access-list-empty") echo '[{"ref":"test-owner/nova-gpu-cloud-other-1","title":"Other","author":"Test Owner","lastRunTime":"2026-11-29 00:00:00.000000","totalVotes":0}]'; exit 0 ;;
+      "cannot-access-list-present") echo '[{"ref":"test-owner/nova-gpu-cloud-nova-job-stub","title":"NOVA GPU Cloud — job-stub","author":"Test Owner","lastRunTime":"2026-11-29 00:00:00.000000","totalVotes":0}]'; exit 0 ;;
+      "cannot-access-list-fail") echo "Connection reset by peer" >&2; exit 1 ;;
+      "cannot-access-list-garbage") echo "not json at all"; exit 0 ;;
+      *) echo '[]'; exit 0 ;;
+    esac
     ;;
   "kernels output")
     # $4 is the -p dir, $5 is the kernel slug
@@ -176,4 +189,89 @@ test('exists requires a kernel id', async (t) => {
   const transport = makeTransport(env);
   await assert.rejects(() => transport.exists(''), /requires a kernel id/);
   await assert.rejects(() => transport.exists(null), /requires a kernel id/);
+});
+
+// -- exists() correction (Claude re-verification verdict, 29 Nov 2026) ----
+// The CLI's real not-found signal for a never-pushed slug is NOT "404".
+// It is exit 1 with (reproduced live 29 Nov ~18:15 WAT,
+// `kaggle kernels status oliversmithh/nova-gpu-cloud-job-209a38f6-f91b`,
+// stdout empty):
+//   Cannot access kernel '<slug>' (Permission 'kernels.get' was denied).
+//   The most likely cause is a wrong kernel slug. The benchmark_task_slug
+//   returned by get_benchmark_leaderboard differs from the actual kernel
+//   slug — use the slug from the notebook URL
+//   (kaggle.com/code/owner/KERNEL-SLUG), not from the leaderboard. It can
+//   also occur if the notebook is private.
+// The same text is printed for a private/inaccessible notebook, so it is
+// ambiguous on its own: exists() treats it as "does not exist" ONLY when
+// the slug belongs to the authenticated user AND `kernels list --mine`
+// confirms the slug is absent from the owner's list. No blanket
+// /kernels\.get/ regex: every other permission error still throws.
+
+test('exists: verified nonexistent kernel returns false (cannot-access + list cross-check)', async (t) => {
+  const { env, logPath } = await makeStub(t, 'cannot-access-list-empty');
+  assert.equal(await makeTransport(env).exists('test-owner/nova-gpu-cloud-job-missing'), false);
+  const log = await readFile(logPath, 'utf8');
+  assert.ok(log.includes('kernels list --mine --format json --page-size 200'), 'cross-check ran');
+});
+
+test('exists: cannot-access but the slug IS in the owner list returns true', async (t) => {
+  const { env } = await makeStub(t, 'cannot-access-list-present');
+  assert.equal(await makeTransport(env).exists('test-owner/nova-gpu-cloud-nova-job-stub'), true);
+});
+
+test('exists: cannot-access for another owner is a conservative failure (no list call)', async (t) => {
+  const { env, logPath } = await makeStub(t, 'cannot-access-other-owner');
+  await assert.rejects(
+    () => makeTransport(env).exists('someone-else/nova-gpu-cloud-job-x'),
+    /kaggle CLI failed/,
+  );
+  const log = await readFile(logPath, 'utf8');
+  assert.ok(!log.includes('kernels list'), 'owner mismatch short-circuits before any list call');
+});
+
+test('exists: ambiguous permission-denied is a conservative failure', async (t) => {
+  const genericStub = await makeStub(t, 'status-permission-generic');
+  await assert.rejects(
+    () => makeTransport(genericStub.env).exists('test-owner/nova-gpu-cloud-job-x'),
+    /kaggle CLI failed/,
+  );
+
+  const listFailStub = await makeStub(t, 'cannot-access-list-fail');
+  await assert.rejects(
+    () => makeTransport(listFailStub.env).exists('test-owner/nova-gpu-cloud-job-missing'),
+    /kaggle CLI failed/,
+  );
+
+  const listGarbageStub = await makeStub(t, 'cannot-access-list-garbage');
+  await assert.rejects(
+    () => makeTransport(listGarbageStub.env).exists('test-owner/nova-gpu-cloud-job-missing'),
+    /unparseable output|kaggle CLI failed/,
+  );
+});
+
+test('exists: authentication failure is a conservative failure', async (t) => {
+  const { env } = await makeStub(t, 'status-auth-fail');
+  await assert.rejects(
+    () => makeTransport(env).exists('test-owner/nova-gpu-cloud-job-x'),
+    /kaggle CLI failed/,
+  );
+});
+
+test('exists: CLI/network failure is a conservative failure', async (t) => {
+  const { env } = await makeStub(t, 'status-net-fail');
+  await assert.rejects(
+    () => makeTransport(env).exists('test-owner/nova-gpu-cloud-job-x'),
+    /kaggle CLI failed/,
+  );
+});
+
+test('kaggleUsername: env pair, kaggle.json fallback, neither returns null', async (t) => {
+  assert.equal(kaggleUsername({ env: FAKE_ENV }), 'test-owner');
+  const dir = await mkdtemp(path.join(tmpdir(), 'nova-kaggle-home-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(path.join(dir, '.kaggle'));
+  await writeFile(path.join(dir, '.kaggle', 'kaggle.json'), JSON.stringify({ username: 'json-owner', key: 'k' }));
+  assert.equal(kaggleUsername({ env: {}, home: dir }), 'json-owner');
+  assert.equal(kaggleUsername({ env: {}, home: '/nonexistent-home' }), null);
 });

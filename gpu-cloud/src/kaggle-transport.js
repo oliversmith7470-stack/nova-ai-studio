@@ -71,6 +71,36 @@ export function kaggleCredentialPresent({ env = process.env, home = os.homedir()
   }
 }
 
+// The authenticated Kaggle username: KAGGLE_USERNAME in the
+// environment, else the `username` field of ~/.kaggle/kaggle.json.
+// Returns null when neither yields one. Used only to decide whether a
+// kernel slug belongs to the authenticated user (the exists()
+// cross-check); it is never logged.
+export function kaggleUsername({ env = process.env, home = os.homedir() } = {}) {
+  const fromEnv = env.KAGGLE_USERNAME;
+  if (typeof fromEnv === 'string' && fromEnv.length > 0) return fromEnv;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(home, '.kaggle', 'kaggle.json'), 'utf8'));
+    return typeof parsed?.username === 'string' && parsed.username.length > 0
+      ? parsed.username
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+// The CLI's cannot-access shape, bound to the requested slug:
+// "Cannot access kernel '<slug>' (Permission 'kernels.get' was denied)".
+// This text is AMBIGUOUS on its own — Kaggle prints it both for a
+// never-pushed slug and for a private/inaccessible notebook — so it is
+// only a verified negative after the owner + list cross-check in
+// exists(). It is deliberately NOT a bare /kernels\.get/ regex: a
+// blanket match would read every permission error as "does not exist".
+function isCannotAccessKernel(output, kernelId) {
+  return output.includes(`Cannot access kernel '${kernelId}'`)
+    && output.includes("Permission 'kernels.get' was denied");
+}
+
 export class KaggleCliTransport {
   constructor({
     execImpl = null,
@@ -88,6 +118,7 @@ export class KaggleCliTransport {
     }
     this.execImpl = execImpl ?? execFileAsync;
     this.env = env;
+    this.home = home;
     this.kaggleBin = kaggleBin;
     this.outputRoot = outputRoot;
     this.kernelTimeoutSeconds = kernelTimeoutSeconds;
@@ -168,13 +199,44 @@ export class KaggleCliTransport {
     throw new Error(`kaggle kernels status returned an unparseable status for ${kernelId}`);
   }
 
+  // The owner's kernel list, as refs. `kernels list --mine --format
+  // json --page-size 200` returns a JSON array of { ref, ... } ordered
+  // newest-first; page-size 200 is the CLI maximum. A failure or an
+  // unparseable result throws — the caller must not read it as
+  // "absent": a missed page would push a duplicate kernel. (In the
+  // poller's use the slug was pushed recently, so it sits on the first
+  // page; the never-pushed case is unaffected by paging.)
+  async _listMineRefs() {
+    const output = await this._run([
+      'kernels', 'list', '--mine', '--format', 'json', '--page-size', '200',
+    ]);
+    let parsed;
+    try {
+      parsed = JSON.parse(output.trim());
+    } catch {
+      throw new Error('kaggle kernels list --mine returned unparseable output');
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error('kaggle kernels list --mine returned a non-array result');
+    }
+    return parsed.map((entry) => entry?.ref).filter((ref) => typeof ref === 'string');
+  }
+
   // Does this kernel exist on Kaggle? Returns true when `kernels
-  // status` parses to a known state, false when the CLI reports the
-  // kernel missing (404 / not found), and throws on any other failure
-  // (transient — the caller must NOT treat it as "does not exist" and
-  // push a second kernel). The poller uses this for resume-before-push:
-  // a crashed poller resumes the existing kernel instead of pushing a
-  // duplicate.
+  // status` parses to a known state. Returns false ONLY on a verified
+  // negative: (a) the CLI explicitly reports the kernel missing
+  // (404 / not found), or (b) the CLI reports `Cannot access kernel
+  // '<slug>' (Permission 'kernels.get' was denied)` AND the slug
+  // belongs to the authenticated user AND a `kernels list --mine`
+  // cross-check confirms the slug is absent from the owner's kernel
+  // list. The cannot-access message is ambiguous on its own — Kaggle
+  // prints the same text for a private/inaccessible notebook — so it
+  // is never treated as "does not exist" without that verification.
+  // Any other failure (auth, network, unparseable output, a list
+  // failure, an owner mismatch) throws: the caller must NOT treat it
+  // as "does not exist" and push a second kernel. The poller uses this
+  // for resume-before-push: a crashed poller resumes the existing
+  // kernel instead of pushing a duplicate.
   async exists(kernelId) {
     if (typeof kernelId !== 'string' || kernelId.length === 0) {
       throw new Error('KaggleCliTransport.exists requires a kernel id');
@@ -185,6 +247,14 @@ export class KaggleCliTransport {
     } catch (err) {
       const out = String(err?.cliOutput ?? err?.message ?? '');
       if (/404|not\s*found/i.test(out)) return false;
+      if (isCannotAccessKernel(out, kernelId)) {
+        const owner = kernelId.split('/')[0];
+        const username = kaggleUsername({ env: this.env, home: this.home });
+        if (owner && username && owner === username) {
+          const refs = await this._listMineRefs();
+          return refs.includes(kernelId);
+        }
+      }
       throw err;
     }
   }
