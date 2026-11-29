@@ -400,6 +400,191 @@ async function handleGemini(request, env) {
   }
 }
 
+// ------------------------------------------- Workers AI image endpoint
+// Phase 1 (28 Nov 2026, Claude ruling + Claude Phase 1 code): isolated
+// POST /api/ai/image (generate) + GET /api/ai/image?key=... (retrieve).
+// Owner-only (valid X-NOVA-OWNER-TOKEN) + licence mirror satisfied;
+// fail closed on every path. FLUX.1-schnell, 4 steps, prompt 3-500
+// chars, 60 neurons est/image, internal daily cap 6000 (best-effort
+// R2 counter, not atomic). Free tier only: any inference failure is a
+// generic 503, never a paid fallback. Images land in nova-clips under
+// ai-images/<day>/<uuid>; retrieval is an owner-gated 302 to a
+// 15-minute presigned GET URL (the same pattern as GET /api/download).
+// The gate below mirrors the POST /api/generate checks
+// (verifyOwnerToken + licenceMirrorSatisfied) without touching that
+// handler: the video pipeline is unchanged.
+
+const AI_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+const AI_IMAGE_STEPS = 4;
+const AI_IMAGE_MAX_BODY = 2048; // bytes
+const AI_IMAGE_MAX_PROMPT = 500; // chars
+const AI_IMAGE_EST_NEURONS = 60; // conservative per-image estimate (verify vs pricing page)
+const AI_IMAGE_NOVA_DAILY_CAP = 6000; // internal cap, not Cloudflare-enforced
+const AI_IMAGE_KEY_RE = /^ai-images\/\d{4}-\d{2}-\d{2}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png)$/;
+
+function aiImageHeaders(request) {
+  return {
+    ...corsHeaders(request, "Content-Type, X-NOVA-OWNER-TOKEN", "GET, POST, OPTIONS"),
+    "cache-control": "no-store",
+  };
+}
+
+// Shared gate for the image endpoints: owner-only + licence mirror.
+// Returns null when allowed, or the denial Response when rejected.
+async function aiImageGateDenied(request, env) {
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: aiImageHeaders(request),
+    });
+  const ownerCheck = verifyOwnerToken(
+    env,
+    request.headers.get("X-NOVA-OWNER-TOKEN") || ""
+  );
+  if (!ownerCheck.ok) {
+    if (ownerCheck.reason === "not-configured") {
+      return respond(500, { error: "service_misconfigured" });
+    }
+    return respond(401, { error: "forbidden" });
+  }
+  const db = env.NOVA_DB;
+  if (!db) {
+    return respond(500, { error: "service_misconfigured" });
+  }
+  if (!(await licenceMirrorSatisfied(db, CHECKPOINT_SHA256))) {
+    return respond(403, { error: "licence-undetermined" });
+  }
+  return null;
+}
+
+async function handleAiImage(request, env) {
+  const headers = aiImageHeaders(request);
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), { status, headers });
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+  if (request.method !== "POST") {
+    return respond(405, { error: "Only POST requests are allowed." });
+  }
+
+  const denied = await aiImageGateDenied(request, env);
+  if (denied) return denied;
+
+  if (!env.AI || !env.CLIPS) {
+    return respond(503, { error: "inference_unavailable" });
+  }
+
+  // Validate size and prompt.
+  const len = Number(request.headers.get("content-length") || 0);
+  if (len > AI_IMAGE_MAX_BODY) {
+    return respond(413, { error: "request_too_large" });
+  }
+  let body;
+  try {
+    const raw = await request.text();
+    if (raw.length > AI_IMAGE_MAX_BODY) {
+      return respond(413, { error: "request_too_large" });
+    }
+    body = JSON.parse(raw);
+  } catch {
+    return respond(400, { error: "bad_request" });
+  }
+  const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
+  if (prompt.length < 3 || prompt.length > AI_IMAGE_MAX_PROMPT) {
+    return respond(400, { error: "invalid_prompt" });
+  }
+
+  // Internal daily cap (best-effort counter in R2; not atomic, so it
+  // is an estimate). The bucket's 1-day lifecycle expires the counter
+  // naturally; a missing counter reads as 0.
+  const day = new Date().toISOString().slice(0, 10);
+  const usageKey = `usage/ai-nova-${day}.json`;
+  let used = 0;
+  try {
+    const o = await env.CLIPS.get(usageKey);
+    if (o) used = Number((await o.json()).neurons) || 0;
+  } catch { /* treat as 0 */ }
+  if (used + AI_IMAGE_EST_NEURONS > AI_IMAGE_NOVA_DAILY_CAP) {
+    return respond(429, { error: "daily_cap_reached" });
+  }
+
+  // Inference. Any failure -> generic error. No fallback of any kind.
+  let b64;
+  try {
+    const out = await env.AI.run(AI_IMAGE_MODEL, { prompt, steps: AI_IMAGE_STEPS });
+    b64 = out?.image;
+    if (typeof b64 !== "string" || !b64) throw new Error("empty");
+  } catch {
+    return respond(503, { error: "inference_unavailable" });
+  }
+
+  // base64 -> bytes, verify it is really an image.
+  let bytes;
+  try {
+    const bin = atob(b64);
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } catch {
+    return respond(502, { error: "bad_inference_output" });
+  }
+  const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8;
+  const isPng = bytes[0] === 0x89 && bytes[1] === 0x50;
+  if (!isJpg && !isPng) return respond(502, { error: "bad_inference_output" });
+
+  const key = `ai-images/${day}/${crypto.randomUUID()}.${isPng ? "png" : "jpg"}`;
+  try {
+    await env.CLIPS.put(key, bytes, {
+      httpMetadata: { contentType: isPng ? "image/png" : "image/jpeg" },
+    });
+    await env.CLIPS.put(
+      usageKey,
+      JSON.stringify({ neurons: used + AI_IMAGE_EST_NEURONS }),
+      { httpMetadata: { contentType: "application/json" } }
+    );
+  } catch {
+    return respond(503, { error: "storage_unavailable" });
+  }
+
+  // Return only the key. Fetch it through GET /api/ai/image?key=...
+  // (owner-gated, 302 to a 15-minute presigned GET URL).
+  return respond(200, { ok: true, key });
+}
+
+// GET /api/ai/image?key=ai-images/<day>/<uuid>.(jpg|png): owner-gated
+// retrieval. Same gate as generation; the key must match the image
+// prefix exactly (no traversal, no other prefix). Returns a 302 to a
+// 15-minute presigned GET URL — the same pattern as GET /api/download.
+async function handleAiImageDownload(request, env) {
+  const headers = aiImageHeaders(request);
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), { status, headers });
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+  if (request.method !== "GET") {
+    return respond(405, { error: "Only GET requests are allowed." });
+  }
+
+  const denied = await aiImageGateDenied(request, env);
+  if (denied) return denied;
+
+  const key = new URL(request.url).searchParams.get("key") || "";
+  if (!AI_IMAGE_KEY_RE.test(key)) {
+    return respond(400, { error: "invalid_key" });
+  }
+  const downloadUrl = await r2PresignedUrl(env, "GET", key, PULL_DOWNLOAD_URL_TTL_SEC);
+  if (!downloadUrl) {
+    return respond(503, { error: "storage_unavailable" });
+  }
+  return new Response(null, {
+    status: 302,
+    headers: { ...headers, Location: downloadUrl },
+  });
+}
+
 // ------------------------------------------- Retired routes (25 Nov 2026)
 // Rev 2 §4.1: /api/motion-generate and /api/motion-status are RETIRED.
 // The frontend was retargeted in the same change (assets/js/main.js now
@@ -4923,6 +5108,16 @@ export default {
 
     if (url.pathname === "/api/gemini") {
       return handleGemini(request, env);
+    }
+
+    // Workers AI image endpoint (Phase 1, 28 Nov 2026): POST generates,
+    // GET retrieves an ai-images/* key (owner-gated 302 to a presigned
+    // GET URL). Any other method on the path gets a 405 from the
+    // handlers themselves.
+    if (url.pathname === "/api/ai/image") {
+      return request.method === "POST"
+        ? handleAiImage(request, env)
+        : handleAiImageDownload(request, env);
     }
 
     // Phase 3 (Rev 2 §4.2, Rev 3 §C-1.1/§C-1.5). The old
