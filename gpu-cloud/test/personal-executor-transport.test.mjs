@@ -149,7 +149,7 @@ test('submit through the factory-built executor reaches the transport (no real K
   assert.equal(out.kernelId, `test-owner/nova-gpu-cloud-${jobId}`);
   // The kernel metadata carries the owner's username, not the placeholder.
   const meta = JSON.parse(await readFile(path.join(packageDir, jobId, 'kernel-metadata.json'), 'utf8'));
-  assert.equal(meta.id, `test-owner/nova-gpu-cloud-${jobId}`);
+  assert.equal(meta.id, `test-owner/nova-gpu-cloud-job-nova-job`);
 });
 
 test('start() resolves through the transport instead of hanging on the pending promise', async (t) => {

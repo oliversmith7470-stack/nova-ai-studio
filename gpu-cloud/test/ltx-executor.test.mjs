@@ -156,7 +156,7 @@ test('LtxKaggleExecutor submit builds the Run 10 package (no transport, no push)
   assert.equal(notebook.nbformat, 4);
   assert.ok(notebookText(notebook).includes('LTXConditionPipeline.from_single_file'));
   const meta = JSON.parse(await readFile(path.join(pkgDir, 'kernel-metadata.json'), 'utf8'));
-  assert.equal(meta.id, '<kaggle-username>/nova-gpu-cloud-nova-job-ltx-pkg');
+  assert.equal(meta.id, '<kaggle-username>/nova-gpu-cloud-job-nova-job');
   assert.equal(meta.enable_gpu, true);
   // Run 10 mounts: checkpoint + T5 via Kaggle Models, keyframes via dataset.
   assert.deepEqual(meta.model_sources, [LTX_CHECKPOINT.modelSource, LTX_T5_MODEL_SOURCE]);

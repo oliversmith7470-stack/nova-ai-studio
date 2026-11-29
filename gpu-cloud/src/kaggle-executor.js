@@ -61,6 +61,27 @@ export const KAGGLE_PROVIDER_ID = 'kaggle-t4';
 // references it via dataset_sources.
 export const KAGGLE_WEIGHTS_DATASET_SLUG = 'wan22-ti2v-5b';
 
+// Kaggle derives the kernel slug from the TITLE and rejects long
+// slugs on SaveKernel with a bare 400 (a 55-char title slug 400s;
+// 27–35-char slugs push fine). A manager job id is `job_<uuid>`
+// (36 chars) — far too long once prefixed with `nova-gpu-cloud-`.
+// Keep the first two uuid groups (12 hex chars): the resulting slug
+// (`nova-gpu-cloud-job-<8hex>-<4hex>`, 33 chars) is short, stable per
+// job, and unique enough (48 bits) at our volume. The underscore is
+// also replaced — Kaggle slugs allow only lowercase alphanumerics +
+// hyphens. Found live 28 Nov 2026 by bisecting the push: the proof
+// payload with a 55-char slug 400s, the identical payload with a
+// 27-char slug saves fine; a long id with a short title saves under
+// the title-derived slug, proving the title (not the id) drives it.
+// The id AND the title must use this same slug so they resolve to
+// each other (the smoke kernel's matching pair is the precedent).
+export function kernelSlug(jobId) {
+  const uuid = String(jobId).replace(/^job_/, '').replace(/_/g, '-');
+  const parts = uuid.split('-');
+  const head = parts.length >= 2 ? `${parts[0]}-${parts[1]}` : (parts[0] || uuid);
+  return `job-${head}`;
+}
+
 export class KaggleExecutor extends BaseExecutor {
   // transport: null (default — human runs the CLI) or an injected object
   //   { push, status, output } (see the module header).
@@ -232,9 +253,10 @@ export class KaggleExecutor extends BaseExecutor {
       );
     }
     const owner = this.kaggleUsername ?? '<kaggle-username>';
+    const slug = kernelSlug(job.id);
     const meta = {
-      id: `${owner}/nova-gpu-cloud-${job.id}`,
-      title: `NOVA GPU Cloud — ${job.id}`,
+      id: `${owner}/nova-gpu-cloud-${slug}`,
+      title: `NOVA GPU Cloud — ${slug}`,
       code_file: 'notebook.ipynb',
       language: 'python',
       kernel_type: 'notebook',
@@ -293,8 +315,8 @@ export class KaggleExecutor extends BaseExecutor {
       ``,
       `## Poll + download the report`,
       ``,
-      `    kaggle kernels status <kaggle-username>/nova-gpu-cloud-${job.id}`,
-      `    kaggle kernels output -p . <kaggle-username>/nova-gpu-cloud-${job.id}`,
+      `    kaggle kernels status <kaggle-username>/nova-gpu-cloud-${kernelSlug(job.id)}`,
+      `    kaggle kernels output -p . <kaggle-username>/nova-gpu-cloud-${kernelSlug(job.id)}`,
       ``,
       `Then file the report JSON (${job.id}.report.json) with the manager (see docs/connection-layer.md §6) and download the MP4 separately — no media passes through the manager (O-27).`,
       ``,
