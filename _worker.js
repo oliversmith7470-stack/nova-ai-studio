@@ -585,6 +585,928 @@ async function handleAiImageDownload(request, env) {
   });
 }
 
+// ------------------------------------------- Agnes provider (29 Nov 2026)
+// Shina, 29 Nov ~06:57: "Lets use it then, connect it to nova and nexorq"
+// [sic — NEXORA]. This block is the NOVA side only: explicit Agnes
+// routes in the Pages Worker. No generic router, no fallback, no paid
+// provider, no LTX pull-model change, no /api/generate change.
+//
+// Proven facts (agnes-proof-test-2026-11-28.md + wiki.agnes-ai.com,
+// fetched 29 Nov 2026):
+// - Direct API base https://apihub.agnes-ai.com, Bearer AGNES_API_KEY
+//   (Pages secret, set by Shina's hand; the connector never releases
+//   the raw key, so the Worker reads it only from env).
+// - Image: POST /v1/images/generations, model agnes-image-2.5-flash,
+//   {model, prompt, size: "1K"|"2K"|"3K"|"4K", ratio,
+//   return_base64: true} -> {data: [{url, b64_json}]}. Synchronous;
+//   docs recommend a 60-360s client timeout. Proof (URL form): 200 +
+//   task_id, b64 empty, URL fetched NoSuchKey (not yet rendered) — the
+//   URL form races. This block requests base64 so the bytes come back
+//   in the response and nothing is fetched from a result host. If only
+//   a URL comes back, it is RECORDED, never fetched.
+// - Video: POST /v1/videos, model agnes-video-2.5-flash, {model,
+//   prompt, seconds: "5", mode: "text", size: "720P",
+//   aspect_ratio: "16:9"} -> {video_id, id/task_id}. Async: poll
+//   GET /agnesapi?video_id=<id>&model_name=agnes-video-2.5-flash
+//   until status completed/failed; completed carries top-level url.
+//   Proof via the local service: 5s 16:9 720p, ~10 min in the free
+//   queue (3x 503 queue-busy first), pix_fmt=yuv420p. Direct-API video
+//   submit is NOT yet proven live — these routes implement the
+//   documented shape; the first live call proves it.
+// - 9:16 portrait has a known upstream rotation defect on 2.5-series
+//   models: 16:9 only (3:4 also safe per the connector doc). 9:16 is
+//   rejected at validation.
+// - Pricing (docs): image 1K-4K and video 720P are $0 under the Angel
+//   User Trial Price ("currently free for a limited time"). The trial
+//   may end: any 402/billing refusal fails closed (502, no retry,
+//   never a paid model or paid fallback).
+//
+// Authorization (Stage 1 updated report): TWO layers, both must pass
+// for a submit:
+//   (1) master env flag NOVA_AGNES_ENABLED === "true" (off by default;
+//       absent or any other value = off). A Pages env change applies
+//       only on redeploy, so the flag alone cannot disable immediately.
+//   (2) owner-signed grant object in R2 (HMAC-SHA-256 with
+//       NOVA_SIGNING_SECRET over the immutable scope), scoped to
+//       provider/operation/max jobs/expiry, written only by the
+//       owner-token grant route below, decremented (compare-and-swap
+//       on the R2 etag) BEFORE dispatch. A refused submit still spends
+//       its unit: the decrement happens before the upstream call, so a
+//       queue-busy 503 consumes one grant unit. Size grants accordingly.
+//   Status reads need the owner gate only (no flag, no grant): reads
+//   spend nothing and are needed for manual checks. Grant issuance
+//   needs the owner gate only: a grant is inert while the flag is off.
+// Job records: R2 JSON under providers/agnes/jobs/<id>.json. The intent
+// is written BEFORE the submit with a conditional put
+// (onlyIf: {etagDoesNotExist: true}); no submit retries; a timeout
+// leaves the job "unknown, manual check" (pollable again — unknown is
+// NOT terminal). NOTE: Miniflare 4.20260730.0 does NOT enforce
+// etagDoesNotExist and swallows etagMatches failures — the CAS paths
+// rest on real-R2 semantics (see worker-agnes.test.mjs header); the
+// live test is the real proof. Polling is client-driven: the status route polls
+// upstream at most once per 10 s, at most 120 polls, only while the job
+// is younger than 24 h. No Worker loops, no cron touch.
+// Output fetch: the result-host allowlist starts EMPTY, so completed
+// outputs are RECORDED (result_url) and never fetched or saved by the
+// Worker — except Agnes IMAGES, which arrive as base64 in the submit
+// response itself (no result-host fetch involved) and are stored in R2
+// under providers/agnes/images/<day>/<uuid>.png, retrievable through
+// the owner-gated download route below. A completed VIDEO can be saved
+// only after an owner-authorised live call reveals its result host and
+// the allowlist is extended — until then the owner opens the recorded
+// result_url in their own browser.
+
+const AGNES_API_BASE = "https://apihub.agnes-ai.com";
+const AGNES_IMAGE_MODEL = "agnes-image-2.5-flash";
+const AGNES_VIDEO_MODEL = "agnes-video-2.5-flash";
+const AGNES_MAX_BODY = 2048; // bytes, submit/grant bodies
+const AGNES_MAX_PROMPT = 500; // chars, same as the Phase 1 image endpoint
+const AGNES_IMAGE_TIMEOUT_MS = 28000; // inside the ~30 s practical ceiling, as Gemini
+const AGNES_VIDEO_SUBMIT_TIMEOUT_MS = 28000;
+const AGNES_VIDEO_POLL_TIMEOUT_MS = 10000;
+const AGNES_MIN_POLL_INTERVAL_MS = 10000;
+const AGNES_MAX_POLL_ATTEMPTS = 120;
+const AGNES_MAX_JOB_AGE_MS = 24 * 60 * 60 * 1000;
+const AGNES_GRANT_MAX_JOBS = 50;
+const AGNES_GRANT_MIN_EXPIRY_SEC = 300;
+const AGNES_GRANT_MAX_EXPIRY_SEC = 7 * 24 * 60 * 60;
+const AGNES_IMAGE_RATIOS = ["1:1", "3:4", "4:3", "16:9", "2:3", "3:2", "21:9"];
+const AGNES_VIDEO_ASPECTS = ["16:9", "3:4"];
+const AGNES_JOB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const AGNES_IMAGE_KEY_RE = /^providers\/agnes\/images\/\d{4}-\d{2}-\d{2}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg)$/;
+
+function agnesHeaders(request) {
+  return {
+    ...corsHeaders(request, "Content-Type, X-NOVA-OWNER-TOKEN", "GET, POST, OPTIONS"),
+    "cache-control": "no-store",
+  };
+}
+
+function agnesEnabled(env) {
+  return env.NOVA_AGNES_ENABLED === "true";
+}
+
+function agnesJobKey(jobId) {
+  return `providers/agnes/jobs/${jobId}.json`;
+}
+
+function agnesGrantKey(grantId) {
+  return `providers/agnes/grants/${grantId}.json`;
+}
+
+// Parse a JSON body the same way the Phase 1 image handler does:
+// size guard first, then one text read, then one parse. Returns
+// { body } or { error: "bad_request" | "request_too_large" }.
+async function agnesParseBody(request, maxBytes) {
+  const len = Number(request.headers.get("content-length") || 0);
+  if (len > maxBytes) return { error: "request_too_large" };
+  let body;
+  try {
+    const raw = await request.text();
+    if (raw.length > maxBytes) return { error: "request_too_large" };
+    body = JSON.parse(raw);
+  } catch {
+    return { error: "bad_request" };
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return { error: "bad_request" };
+  }
+  return { body };
+}
+
+function agnesValidPrompt(prompt) {
+  return typeof prompt === "string" && prompt.trim().length >= 3 && prompt.trim().length <= AGNES_MAX_PROMPT;
+}
+
+// --- Grants -------------------------------------------------------
+// Canonical string for the grant HMAC. Covers the IMMUTABLE scope
+// only: `remaining` changes on every consumption, so it is NOT signed
+// — the counter is protected by the compare-and-swap write (etag
+// match), not by the signature. Residual risk, stated plainly: anyone
+// with direct R2 write access could reset the counter; only the Worker
+// holds R2 credentials, the same residual as the account-wide D1 token
+// scope (NEXORA scope ruling, Option A).
+function agnesGrantCanonical(grant) {
+  return [
+    "agnes-grant-v1",
+    grant.grantId,
+    "agnes",
+    grant.operation,
+    String(grant.maxJobs),
+    grant.expiresAt,
+    grant.issuedAt,
+  ].join("\n");
+}
+
+async function verifyAgnesGrant(env, grant) {
+  if (!grant || grant.version !== 1 || grant.provider !== "agnes") {
+    return { ok: false, error: "grant_invalid" };
+  }
+  if (typeof grant.grantId !== "string" || !AGNES_JOB_ID_RE.test(grant.grantId)) {
+    return { ok: false, error: "grant_invalid" };
+  }
+  if (!["image", "video", "both"].includes(grant.operation)) {
+    return { ok: false, error: "grant_invalid" };
+  }
+  if (!Number.isInteger(grant.maxJobs) || grant.maxJobs < 1 || grant.maxJobs > AGNES_GRANT_MAX_JOBS) {
+    return { ok: false, error: "grant_invalid" };
+  }
+  if (!Number.isInteger(grant.remaining) || grant.remaining < 0 || grant.remaining > grant.maxJobs) {
+    return { ok: false, error: "grant_invalid" };
+  }
+  if (typeof grant.expiresAt !== "string" || Number.isNaN(Date.parse(grant.expiresAt))) {
+    return { ok: false, error: "grant_invalid" };
+  }
+  if (typeof grant.issuedAt !== "string" || Number.isNaN(Date.parse(grant.issuedAt))) {
+    return { ok: false, error: "grant_invalid" };
+  }
+  if (typeof grant.signature !== "string" || !/^[0-9a-f]{64}$/.test(grant.signature)) {
+    return { ok: false, error: "grant_invalid" };
+  }
+  const secrets = [env.NOVA_SIGNING_SECRET, env.NOVA_SIGNING_SECRET_PREVIOUS].filter(
+    (s) => typeof s === "string" && s.length > 0
+  );
+  if (secrets.length === 0) return { ok: false, error: "grant_invalid" };
+  const canonical = agnesGrantCanonical(grant);
+  const presented = new TextEncoder().encode(grant.signature.toLowerCase());
+  for (const secret of secrets) {
+    const expected = await hmacSha256Hex(secret, canonical);
+    if (timingSafeEqual(new TextEncoder().encode(expected), presented)) {
+      if (Date.parse(grant.expiresAt) <= Date.now()) {
+        return { ok: false, error: "grant_expired" };
+      }
+      return { ok: true };
+    }
+  }
+  return { ok: false, error: "grant_invalid" };
+}
+
+function isR2PreconditionError(err) {
+  return /precondition|412|etag/i.test(String((err && err.message) || err || ""));
+}
+
+// Decrement a grant BEFORE dispatch (compare-and-swap on the R2 etag,
+// up to 3 attempts). Returns { ok: true, grant } or
+// { ok: false, error }. A refused submit still spends its unit.
+async function consumeAgnesGrant(env, grantId, operation) {
+  if (typeof grantId !== "string" || !AGNES_JOB_ID_RE.test(grantId)) {
+    return { ok: false, error: "grant_not_found" };
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const obj = await env.CLIPS.get(agnesGrantKey(grantId));
+    if (!obj) return { ok: false, error: "grant_not_found" };
+    let grant;
+    try {
+      grant = await obj.json();
+    } catch {
+      return { ok: false, error: "grant_invalid" };
+    }
+    const verified = await verifyAgnesGrant(env, grant);
+    if (!verified.ok) return { ok: false, error: verified.error };
+    if (grant.operation !== "both" && grant.operation !== operation) {
+      return { ok: false, error: "grant_operation_mismatch" };
+    }
+    if (grant.remaining <= 0) return { ok: false, error: "grant_exhausted" };
+    const next = { ...grant, remaining: grant.remaining - 1 };
+    try {
+      await env.CLIPS.put(agnesGrantKey(grantId), JSON.stringify(next), {
+        httpMetadata: { contentType: "application/json" },
+        onlyIf: { etagMatches: obj.etag },
+      });
+      return { ok: true, grant: next };
+    } catch (err) {
+      if (isR2PreconditionError(err)) continue; // lost the race; re-read and retry
+      throw err;
+    }
+  }
+  return { ok: false, error: "grant_unavailable" };
+}
+
+function grantErrorStatus(error) {
+  if (error === "grant_not_found") return 404;
+  if (error === "grant_exhausted") return 409;
+  if (error === "grant_unavailable") return 503;
+  return 403; // grant_invalid, grant_expired, grant_operation_mismatch
+}
+
+// Spend one grant unit for a submit. Returns { ok: true, grant } or
+// { ok: false, status, error }. Call only after the request body has
+// validated — a malformed request must not burn a unit.
+async function agnesSpendGrant(env, operation, grantId) {
+  if (typeof grantId !== "string" || !AGNES_JOB_ID_RE.test(grantId)) {
+    return { ok: false, status: 400, error: "invalid_grant_id" };
+  }
+  const consumed = await consumeAgnesGrant(env, grantId, operation);
+  if (!consumed.ok) {
+    return { ok: false, status: grantErrorStatus(consumed.error), error: consumed.error };
+  }
+  return { ok: true, grant: consumed.grant };
+}
+
+// --- Job records --------------------------------------------------
+function newAgnesJob({ operation, grantId, prompt, extra }) {
+  const now = new Date().toISOString();
+  return {
+    version: 1,
+    provider: "agnes",
+    operation,
+    jobId: crypto.randomUUID(),
+    grantId,
+    prompt,
+    ...extra,
+    status: "submitted",
+    upstreamTaskId: null,
+    upstreamVideoId: null,
+    resultUrl: null,
+    r2Key: null,
+    saved: false,
+    progress: null,
+    error: null,
+    upstreamStatus: null,
+    attempts: 0,
+    polledAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+async function agnesPutJob(env, job) {
+  job.updatedAt = new Date().toISOString();
+  await env.CLIPS.put(agnesJobKey(job.jobId), JSON.stringify(job), {
+    httpMetadata: { contentType: "application/json" },
+  });
+}
+
+async function agnesGetJob(env, jobId) {
+  if (typeof jobId !== "string" || !AGNES_JOB_ID_RE.test(jobId)) return null;
+  const obj = await env.CLIPS.get(agnesJobKey(jobId));
+  if (!obj) return null;
+  try {
+    const job = await obj.json();
+    if (!job || job.provider !== "agnes") return null;
+    return job;
+  } catch {
+    return null;
+  }
+}
+
+// --- Grant issuance -----------------------------------------------
+// POST /api/p/agnes/grant — owner-only (aiImageGateDenied). The master
+// flag is NOT required: a grant is inert while the flag is off.
+async function handleAgnesGrant(request, env) {
+  const headers = agnesHeaders(request);
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), { status, headers });
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+  if (request.method !== "POST") {
+    return respond(405, { error: "Only POST requests are allowed." });
+  }
+
+  const denied = await aiImageGateDenied(request, env);
+  if (denied) return denied;
+
+  if (!env.NOVA_SIGNING_SECRET) {
+    return respond(500, { error: "service_misconfigured" });
+  }
+  if (!env.CLIPS) {
+    return respond(503, { error: "storage_unavailable" });
+  }
+
+  const parsed = await agnesParseBody(request, AGNES_MAX_BODY);
+  if (parsed.error) {
+    return respond(parsed.error === "request_too_large" ? 413 : 400, { error: parsed.error });
+  }
+  const body = parsed.body;
+
+  const operation = body.operation === undefined ? "both" : body.operation;
+  if (!["image", "video", "both"].includes(operation)) {
+    return respond(400, { error: "invalid_operation" });
+  }
+  const maxJobs = body.maxJobs === undefined ? 5 : body.maxJobs;
+  if (!Number.isInteger(maxJobs) || maxJobs < 1 || maxJobs > AGNES_GRANT_MAX_JOBS) {
+    return respond(400, { error: "invalid_max_jobs" });
+  }
+  const expiresInSec = body.expiresInSec === undefined ? 3600 : body.expiresInSec;
+  if (
+    !Number.isInteger(expiresInSec) ||
+    expiresInSec < AGNES_GRANT_MIN_EXPIRY_SEC ||
+    expiresInSec > AGNES_GRANT_MAX_EXPIRY_SEC
+  ) {
+    return respond(400, { error: "invalid_expiry" });
+  }
+
+  const now = Date.now();
+  const grant = {
+    version: 1,
+    provider: "agnes",
+    grantId: crypto.randomUUID(),
+    operation,
+    maxJobs,
+    remaining: maxJobs,
+    issuedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + expiresInSec * 1000).toISOString(),
+    signature: "",
+  };
+  grant.signature = await hmacSha256Hex(env.NOVA_SIGNING_SECRET, agnesGrantCanonical(grant));
+  try {
+    await env.CLIPS.put(agnesGrantKey(grant.grantId), JSON.stringify(grant), {
+      httpMetadata: { contentType: "application/json" },
+      onlyIf: { etagDoesNotExist: true },
+    });
+  } catch (err) {
+    if (isR2PreconditionError(err)) return respond(409, { error: "grant_exists" });
+    return respond(503, { error: "storage_unavailable" });
+  }
+  return respond(200, {
+    ok: true,
+    grant_id: grant.grantId,
+    operation: grant.operation,
+    remaining: grant.remaining,
+    expires_at: grant.expiresAt,
+  });
+}
+
+// --- Image submit -------------------------------------------------
+// POST /api/p/agnes/image/submit — owner gate + master flag + grant,
+// then one synchronous upstream call (base64 form). The image bytes
+// come back in the response, so no result host is ever fetched.
+async function handleAgnesImageSubmit(request, env) {
+  const headers = agnesHeaders(request);
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), { status, headers });
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+  if (request.method !== "POST") {
+    return respond(405, { error: "Only POST requests are allowed." });
+  }
+
+  const denied = await aiImageGateDenied(request, env);
+  if (denied) return denied;
+  if (!agnesEnabled(env)) {
+    return respond(503, { error: "agnes_disabled" });
+  }
+
+  const parsed = await agnesParseBody(request, AGNES_MAX_BODY);
+  if (parsed.error) {
+    return respond(parsed.error === "request_too_large" ? 413 : 400, { error: parsed.error });
+  }
+  const body = parsed.body;
+  const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+  if (!agnesValidPrompt(prompt)) {
+    return respond(400, { error: "invalid_prompt" });
+  }
+  const size = body.size === undefined ? "1K" : body.size;
+  if (!["1K", "2K", "3K", "4K"].includes(size)) {
+    return respond(400, { error: "invalid_size" });
+  }
+  const ratio = body.ratio === undefined ? "1:1" : body.ratio;
+  if (!AGNES_IMAGE_RATIOS.includes(ratio)) {
+    return respond(400, { error: "invalid_ratio" });
+  }
+
+  if (!env.AGNES_API_KEY) {
+    return respond(500, { error: "agnes_not_configured" });
+  }
+  if (!env.CLIPS) {
+    return respond(503, { error: "storage_unavailable" });
+  }
+
+  const spent = await agnesSpendGrant(env, "image", body.grant_id);
+  if (!spent.ok) return respond(spent.status, { error: spent.error });
+
+  const job = newAgnesJob({
+    operation: "image",
+    grantId: spent.grant.grantId,
+    prompt,
+    extra: { size, ratio },
+  });
+  try {
+    await env.CLIPS.put(agnesJobKey(job.jobId), JSON.stringify(job), {
+      httpMetadata: { contentType: "application/json" },
+      onlyIf: { etagDoesNotExist: true },
+    });
+  } catch (err) {
+    if (isR2PreconditionError(err)) return respond(409, { error: "job_exists" });
+    return respond(503, { error: "storage_unavailable" });
+  }
+
+  let upstreamStatus = null;
+  let upstreamText = "";
+  try {
+    const startedAt = Date.now();
+    const res = await fetch(`${AGNES_API_BASE}/v1/images/generations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${env.AGNES_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: AGNES_IMAGE_MODEL,
+        prompt,
+        size,
+        ratio,
+        return_base64: true,
+      }),
+      signal: AbortSignal.timeout(AGNES_IMAGE_TIMEOUT_MS),
+    });
+    upstreamStatus = res.status;
+    upstreamText = await res.text();
+    console.info("Agnes image upstream response:", JSON.stringify({
+      status: res.status,
+      ok: res.ok,
+      elapsedMs: Date.now() - startedAt,
+    }));
+  } catch (fetchError) {
+    // Timeout or network failure: the job is "unknown, manual check".
+    // No retry — a retry could double-spend the grant and the upstream
+    // call may still have completed.
+    job.status = "unknown";
+    job.error = "upstream_timeout";
+    await agnesPutJob(env, job);
+    return respond(502, { error: "agnes_unavailable" });
+  }
+
+  job.upstreamStatus = upstreamStatus;
+  if (upstreamStatus === 402) {
+    // Billing refusal: the free trial may have ended. Fail closed.
+    job.status = "failed";
+    job.error = "agnes_billing";
+    await agnesPutJob(env, job);
+    return respond(502, { error: "agnes_unavailable" });
+  }
+  if (upstreamStatus === 503) {
+    job.status = "failed";
+    job.error = "agnes_queue_busy";
+    await agnesPutJob(env, job);
+    return respond(503, { error: "agnes_queue_busy" });
+  }
+  if (upstreamStatus < 200 || upstreamStatus >= 300) {
+    job.status = "failed";
+    job.error = "agnes_upstream_error";
+    await agnesPutJob(env, job);
+    return respond(502, { error: "agnes_unavailable" });
+  }
+
+  let result;
+  try {
+    result = JSON.parse(upstreamText);
+  } catch {
+    job.status = "failed";
+    job.error = "agnes_bad_response";
+    await agnesPutJob(env, job);
+    return respond(502, { error: "agnes_unavailable" });
+  }
+  const datum = Array.isArray(result?.data) ? result.data[0] : null;
+  if (typeof datum?.task_id === "string") job.upstreamTaskId = datum.task_id;
+  if (typeof result?.id === "string") job.upstreamTaskId = result.id;
+  if (typeof result?.task_id === "string") job.upstreamTaskId = result.task_id;
+
+  const b64 = typeof datum?.b64_json === "string" ? datum.b64_json : "";
+  if (b64) {
+    let bytes;
+    try {
+      const bin = atob(b64);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } catch {
+      job.status = "failed";
+      job.error = "agnes_bad_response";
+      await agnesPutJob(env, job);
+      return respond(502, { error: "agnes_unavailable" });
+    }
+    const isPng = bytes[0] === 0x89 && bytes[1] === 0x50;
+    const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8;
+    if (!isPng && !isJpg) {
+      job.status = "failed";
+      job.error = "agnes_bad_response";
+      await agnesPutJob(env, job);
+      return respond(502, { error: "agnes_unavailable" });
+    }
+    const day = new Date().toISOString().slice(0, 10);
+    const key = `providers/agnes/images/${day}/${crypto.randomUUID()}.${isPng ? "png" : "jpg"}`;
+    try {
+      await env.CLIPS.put(key, bytes, {
+        httpMetadata: { contentType: isPng ? "image/png" : "image/jpeg" },
+      });
+    } catch {
+      job.status = "failed";
+      job.error = "storage_unavailable";
+      await agnesPutJob(env, job);
+      return respond(503, { error: "storage_unavailable" });
+    }
+    job.status = "completed";
+    job.r2Key = key;
+    job.saved = true;
+    await agnesPutJob(env, job);
+    return respond(200, {
+      ok: true,
+      job_id: job.jobId,
+      operation: "image",
+      status: "completed",
+      key,
+    });
+  }
+
+  // URL-only response (the form the 28 Nov proof saw): record the URL,
+  // never fetch it — the result-host allowlist is empty.
+  if (typeof datum?.url === "string" && datum.url) {
+    job.status = "completed_unverified";
+    job.resultUrl = datum.url;
+    await agnesPutJob(env, job);
+    return respond(200, {
+      ok: true,
+      job_id: job.jobId,
+      operation: "image",
+      status: "completed_unverified",
+      result_url: datum.url,
+      saved: false,
+    });
+  }
+
+  job.status = "failed";
+  job.error = "agnes_bad_response";
+  await agnesPutJob(env, job);
+  return respond(502, { error: "agnes_unavailable" });
+}
+
+// --- Image status -------------------------------------------------
+// GET /api/p/agnes/image/status?id=<jobId> — owner gate only. No
+// upstream image poll endpoint exists in the official docs, so the
+// stored record IS the status.
+async function handleAgnesImageStatus(request, env) {
+  const headers = agnesHeaders(request);
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), { status, headers });
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+  if (request.method !== "GET") {
+    return respond(405, { error: "Only GET requests are allowed." });
+  }
+
+  const denied = await aiImageGateDenied(request, env);
+  if (denied) return denied;
+  if (!env.CLIPS) {
+    return respond(503, { error: "storage_unavailable" });
+  }
+
+  const jobId = new URL(request.url).searchParams.get("id") || "";
+  const job = await agnesGetJob(env, jobId);
+  if (!job || job.operation !== "image") {
+    return respond(404, { error: "job_not_found" });
+  }
+  return respond(200, { ok: true, job, polled: false });
+}
+
+// --- Image download -----------------------------------------------
+// GET /api/p/agnes/image/download?key=providers/agnes/images/<day>/<uuid>.(png|jpg)
+// Owner-gated 302 to a 15-minute presigned GET URL — the same pattern
+// as GET /api/ai/image. The key must match the Agnes images prefix
+// exactly (no traversal, no other prefix).
+async function handleAgnesImageDownload(request, env) {
+  const headers = agnesHeaders(request);
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), { status, headers });
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+  if (request.method !== "GET") {
+    return respond(405, { error: "Only GET requests are allowed." });
+  }
+
+  const denied = await aiImageGateDenied(request, env);
+  if (denied) return denied;
+
+  const key = new URL(request.url).searchParams.get("key") || "";
+  if (!AGNES_IMAGE_KEY_RE.test(key)) {
+    return respond(400, { error: "invalid_key" });
+  }
+  const downloadUrl = await r2PresignedUrl(env, "GET", key, PULL_DOWNLOAD_URL_TTL_SEC);
+  if (!downloadUrl) {
+    return respond(503, { error: "storage_unavailable" });
+  }
+  return new Response(null, {
+    status: 302,
+    headers: { ...headers, Location: downloadUrl },
+  });
+}
+
+// --- Video submit -------------------------------------------------
+// POST /api/p/agnes/video/submit — owner gate + master flag + grant,
+// then one upstream task creation. Async: the job is "queued" and the
+// client polls GET /api/p/agnes/video/status.
+async function handleAgnesVideoSubmit(request, env) {
+  const headers = agnesHeaders(request);
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), { status, headers });
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+  if (request.method !== "POST") {
+    return respond(405, { error: "Only POST requests are allowed." });
+  }
+
+  const denied = await aiImageGateDenied(request, env);
+  if (denied) return denied;
+  if (!agnesEnabled(env)) {
+    return respond(503, { error: "agnes_disabled" });
+  }
+
+  const parsed = await agnesParseBody(request, AGNES_MAX_BODY);
+  if (parsed.error) {
+    return respond(parsed.error === "request_too_large" ? 413 : 400, { error: parsed.error });
+  }
+  const body = parsed.body;
+  const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+  if (!agnesValidPrompt(prompt)) {
+    return respond(400, { error: "invalid_prompt" });
+  }
+  const seconds = body.seconds === undefined ? 5 : Number(body.seconds);
+  if (!Number.isInteger(seconds) || seconds < 4 || seconds > 12) {
+    return respond(400, { error: "invalid_seconds" });
+  }
+  const aspectRatio = body.aspect_ratio === undefined ? "16:9" : body.aspect_ratio;
+  if (!AGNES_VIDEO_ASPECTS.includes(aspectRatio)) {
+    return respond(400, { error: "invalid_aspect_ratio" });
+  }
+
+  if (!env.AGNES_API_KEY) {
+    return respond(500, { error: "agnes_not_configured" });
+  }
+  if (!env.CLIPS) {
+    return respond(503, { error: "storage_unavailable" });
+  }
+
+  const spent = await agnesSpendGrant(env, "video", body.grant_id);
+  if (!spent.ok) return respond(spent.status, { error: spent.error });
+
+  const job = newAgnesJob({
+    operation: "video",
+    grantId: spent.grant.grantId,
+    prompt,
+    extra: { seconds, aspectRatio },
+  });
+  try {
+    await env.CLIPS.put(agnesJobKey(job.jobId), JSON.stringify(job), {
+      httpMetadata: { contentType: "application/json" },
+      onlyIf: { etagDoesNotExist: true },
+    });
+  } catch (err) {
+    if (isR2PreconditionError(err)) return respond(409, { error: "job_exists" });
+    return respond(503, { error: "storage_unavailable" });
+  }
+
+  let upstreamStatus = null;
+  let upstreamText = "";
+  try {
+    const startedAt = Date.now();
+    const res = await fetch(`${AGNES_API_BASE}/v1/videos`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${env.AGNES_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: AGNES_VIDEO_MODEL,
+        prompt,
+        seconds: String(seconds),
+        mode: "text",
+        size: "720P",
+        aspect_ratio: aspectRatio,
+      }),
+      signal: AbortSignal.timeout(AGNES_VIDEO_SUBMIT_TIMEOUT_MS),
+    });
+    upstreamStatus = res.status;
+    upstreamText = await res.text();
+    console.info("Agnes video upstream response:", JSON.stringify({
+      status: res.status,
+      ok: res.ok,
+      elapsedMs: Date.now() - startedAt,
+    }));
+  } catch (fetchError) {
+    // Timeout or network failure: the job is "unknown, manual check".
+    // No retry — the upstream call may still have created the task.
+    job.status = "unknown";
+    job.error = "upstream_timeout";
+    await agnesPutJob(env, job);
+    return respond(502, { error: "agnes_unavailable" });
+  }
+
+  job.upstreamStatus = upstreamStatus;
+  if (upstreamStatus === 402) {
+    job.status = "failed";
+    job.error = "agnes_billing";
+    await agnesPutJob(env, job);
+    return respond(502, { error: "agnes_unavailable" });
+  }
+  if (upstreamStatus === 503) {
+    job.status = "failed";
+    job.error = "agnes_queue_busy";
+    await agnesPutJob(env, job);
+    return respond(503, { error: "agnes_queue_busy" });
+  }
+  if (upstreamStatus < 200 || upstreamStatus >= 300) {
+    job.status = "failed";
+    job.error = "agnes_upstream_error";
+    await agnesPutJob(env, job);
+    return respond(502, { error: "agnes_unavailable" });
+  }
+
+  let result;
+  try {
+    result = JSON.parse(upstreamText);
+  } catch {
+    job.status = "failed";
+    job.error = "agnes_bad_response";
+    await agnesPutJob(env, job);
+    return respond(502, { error: "agnes_unavailable" });
+  }
+  const videoId = typeof result?.video_id === "string" ? result.video_id : "";
+  if (!videoId) {
+    job.status = "failed";
+    job.error = "agnes_bad_response";
+    await agnesPutJob(env, job);
+    return respond(502, { error: "agnes_unavailable" });
+  }
+  job.status = "queued";
+  job.upstreamVideoId = videoId;
+  if (typeof result?.id === "string") job.upstreamTaskId = result.id;
+  if (typeof result?.task_id === "string") job.upstreamTaskId = result.task_id;
+  await agnesPutJob(env, job);
+  return respond(202, {
+    ok: true,
+    job_id: job.jobId,
+    operation: "video",
+    status: "queued",
+    video_id: videoId,
+  });
+}
+
+// --- Video status -------------------------------------------------
+// GET /api/p/agnes/video/status?id=<jobId> — owner gate only. Polls
+// upstream at most once per 10 s, at most 120 polls, only while the job
+// is younger than 24 h. Terminal / stale / capped / too-soon reads are
+// served from the stored record with polled: false.
+async function handleAgnesVideoStatus(request, env) {
+  const headers = agnesHeaders(request);
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), { status, headers });
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+  if (request.method !== "GET") {
+    return respond(405, { error: "Only GET requests are allowed." });
+  }
+
+  const denied = await aiImageGateDenied(request, env);
+  if (denied) return denied;
+  if (!env.CLIPS) {
+    return respond(503, { error: "storage_unavailable" });
+  }
+
+  const jobId = new URL(request.url).searchParams.get("id") || "";
+  const job = await agnesGetJob(env, jobId);
+  if (!job || job.operation !== "video") {
+    return respond(404, { error: "job_not_found" });
+  }
+
+  if (job.status === "completed" || job.status === "failed") {
+    return respond(200, { ok: true, job, polled: false });
+  }
+  if (Date.now() - Date.parse(job.createdAt) > AGNES_MAX_JOB_AGE_MS) {
+    return respond(200, { ok: true, job, polled: false, stale: true });
+  }
+  if (job.attempts >= AGNES_MAX_POLL_ATTEMPTS) {
+    return respond(200, { ok: true, job, polled: false, poll_limit_reached: true });
+  }
+  if (job.polledAt && Date.now() - Date.parse(job.polledAt) < AGNES_MIN_POLL_INTERVAL_MS) {
+    return respond(200, { ok: true, job, polled: false });
+  }
+  if (!job.upstreamVideoId) {
+    // Submitted but never accepted upstream (e.g. the submit timed
+    // out): nothing to poll. The record says "unknown, manual check".
+    return respond(200, { ok: true, job, polled: false });
+  }
+  if (!env.AGNES_API_KEY) {
+    return respond(200, { ok: true, job, polled: false });
+  }
+
+  // One upstream poll. The caller re-polls.
+  job.attempts += 1;
+  job.polledAt = new Date().toISOString();
+  let upstreamStatus = null;
+  let upstreamText = "";
+  try {
+    const pollUrl =
+      `${AGNES_API_BASE}/agnesapi?video_id=${encodeURIComponent(job.upstreamVideoId)}` +
+      `&model_name=${encodeURIComponent(AGNES_VIDEO_MODEL)}`;
+    const res = await fetch(pollUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${env.AGNES_API_KEY}` },
+      signal: AbortSignal.timeout(AGNES_VIDEO_POLL_TIMEOUT_MS),
+    });
+    upstreamStatus = res.status;
+    upstreamText = await res.text();
+  } catch (fetchError) {
+    job.status = "unknown";
+    job.error = "upstream_timeout";
+    await agnesPutJob(env, job);
+    return respond(200, { ok: true, job, polled: true });
+  }
+
+  job.upstreamStatus = upstreamStatus;
+  if (upstreamStatus === 404) {
+    job.status = "failed";
+    job.error = "agnes_task_gone";
+  } else if (upstreamStatus === 402) {
+    job.status = "failed";
+    job.error = "agnes_billing";
+  } else if (upstreamStatus === 503) {
+    job.error = "agnes_queue_busy"; // status unchanged: still queued/in_progress
+  } else if (upstreamStatus < 200 || upstreamStatus >= 300) {
+    job.error = "agnes_upstream_error";
+  } else {
+    let result = null;
+    try {
+      result = JSON.parse(upstreamText);
+    } catch {
+      result = null;
+    }
+    if (result && typeof result === "object") {
+      if (typeof result.progress === "number") job.progress = result.progress;
+      const upstreamState = typeof result.status === "string" ? result.status : "";
+      if (upstreamState === "completed") {
+        job.status = "completed";
+        job.progress = 100;
+        job.error = null;
+        // The result host is NOT in the allowlist (empty), so the
+        // video is recorded, never fetched or saved.
+        if (typeof result.url === "string" && result.url) job.resultUrl = result.url;
+      } else if (upstreamState === "failed") {
+        job.status = "failed";
+        job.error = "agnes_failed";
+      } else if (upstreamState === "queued" || upstreamState === "in_progress") {
+        job.status = upstreamState;
+        job.error = null;
+      }
+      // Any other upstream status string leaves the stored status alone.
+    } else {
+      job.error = "agnes_bad_response";
+    }
+  }
+  await agnesPutJob(env, job);
+  return respond(200, { ok: true, job, polled: true });
+}
+
 // ------------------------------------------- Retired routes (25 Nov 2026)
 // Rev 2 §4.1: /api/motion-generate and /api/motion-status are RETIRED.
 // The frontend was retargeted in the same change (assets/js/main.js now
@@ -5118,6 +6040,28 @@ export default {
       return request.method === "POST"
         ? handleAiImage(request, env)
         : handleAiImageDownload(request, env);
+    }
+
+    // Agnes provider (29 Nov 2026): explicit routes, no router picks
+    // a provider and there is no fallback. Submit needs the owner
+    // gate + master flag + grant; status/download need the owner gate.
+    if (url.pathname === "/api/p/agnes/grant") {
+      return handleAgnesGrant(request, env);
+    }
+    if (url.pathname === "/api/p/agnes/image/submit") {
+      return handleAgnesImageSubmit(request, env);
+    }
+    if (url.pathname === "/api/p/agnes/image/status") {
+      return handleAgnesImageStatus(request, env);
+    }
+    if (url.pathname === "/api/p/agnes/image/download") {
+      return handleAgnesImageDownload(request, env);
+    }
+    if (url.pathname === "/api/p/agnes/video/submit") {
+      return handleAgnesVideoSubmit(request, env);
+    }
+    if (url.pathname === "/api/p/agnes/video/status") {
+      return handleAgnesVideoStatus(request, env);
     }
 
     // Phase 3 (Rev 2 §4.2, Rev 3 §C-1.1/§C-1.5). The old
