@@ -762,6 +762,15 @@ function personalApi(t, { personalFlag = true, seedHeartbeat = true } = {}) {
     // determination for the run-10 checkpoint — the helper writes one
     // into a temp file so personal submits are not licence-refused.
     licenceDeterminationPath: path.join(dir, 'licence-determination.json'),
+    // Test-isolation fix (reviewer-approved 30 Nov 2026): the permit
+    // path must also be temp. Without it makeApi defaults to the live
+    // production path (/etc/nova-api/commissioning-permit.json), so a
+    // live permit file on the host makes the flag-off test return
+    // `no-capacity` instead of `activation-false` — the test result
+    // depended on host state, not on the code under test. The temp
+    // path contains no permit markers unless a test deliberately
+    // creates them, and tempDir(t) removes the whole dir afterwards.
+    commissioningPermitPath: path.join(dir, 'commissioning-permit.json'),
   }).then((ctx) => {
     ctx.api.setLicenceDetermination({
       kind: 'owner-determination',
