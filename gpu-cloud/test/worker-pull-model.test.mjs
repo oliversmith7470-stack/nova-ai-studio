@@ -854,3 +854,145 @@ describe('M2 R2 delete (storage-runner backstop)', () => {
     assert.equal(res.json.error, 'r2-delete-failed');
   });
 });
+
+// -- R2 pre-GPU proof diagnostic (Claude verdict 30 Nov 2026, §D) --------
+// POST /internal/r2-check: internal API-secret auth only; keys are
+// restricted to commissioning/r2-check-<32 hex>.txt, minted by the
+// Worker on "presign". Presigning is pure SigV4 crypto and never
+// touches the network, so the presign path is fully testable here
+// with dummy R2 credentials; verify/delete need the live bucket
+// (their fail-closed 502 paths are tested here instead).
+
+describe('R2 check diagnostic (pre-GPU proof)', () => {
+  const CHECK_KEY_RE = /^commissioning\/r2-check-[0-9a-f]{32}\.txt$/;
+  const KEY = 'commissioning/r2-check-' + 'a'.repeat(32) + '.txt';
+
+  test('r2-check without auth is 401; poller auth is not internal auth', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    const bodyText = JSON.stringify({ action: 'presign' });
+    const noAuth = await callWorker(ctx.mf, 'POST', '/internal/r2-check', { rawBody: bodyText });
+    assert.equal(noAuth.status, 401);
+    const poller = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+      rawBody: bodyText,
+      headers: pollerHeaders('POST', '/internal/r2-check', bodyText),
+    });
+    assert.equal(poller.status, 401, 'the poller secret cannot call an internal endpoint');
+  });
+
+  test('r2-check rejects an unknown action', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    const bodyText = JSON.stringify({ action: 'explode' });
+    const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+      rawBody: bodyText,
+      headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error, 'invalid_action');
+  });
+
+  test('r2-check presign with R2 unconfigured is 503', async (t) => {
+    const ctx = await bootPullModel({ r2: false });
+    t.after(ctx.cleanup);
+    const bodyText = JSON.stringify({ action: 'presign' });
+    const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+      rawBody: bodyText,
+      headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+    });
+    assert.equal(res.status, 503);
+    assert.equal(res.json.error, 'r2-unavailable');
+  });
+
+  test('r2-check presign mints a keyed PUT URL and never leaks the secret', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    const bodyText = JSON.stringify({ action: 'presign' });
+    const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+      rawBody: bodyText,
+      headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+    });
+    assert.equal(res.status, 200, `expected 200, got ${res.status} ${res.text.slice(0, 200)}`);
+    assert.equal(res.json.presigned, true);
+    assert.match(res.json.key, CHECK_KEY_RE);
+    assert.equal(typeof res.json.uploadUrl, 'string');
+    assert.ok(res.json.uploadUrl.includes('/nova-clips/' + res.json.key));
+    assert.ok(res.json.uploadUrl.includes('X-Amz-Signature='));
+    assert.ok(!res.json.uploadUrl.includes(TEST_R2_SECRET_ACCESS_KEY), 'URL must not leak the secret');
+    assert.ok(!res.text.includes(TEST_R2_SECRET_ACCESS_KEY), 'response must not leak the secret');
+    // A second presign mints a different key.
+    const bodyText2 = JSON.stringify({ action: 'presign' });
+    const res2 = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+      rawBody: bodyText2,
+      headers: internalHeaders('POST', '/internal/r2-check', bodyText2),
+    });
+    assert.equal(res2.status, 200);
+    assert.notEqual(res2.json.key, res.json.key);
+  });
+
+  test('r2-check verify/delete refuse keys outside the commissioning shape', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    for (const badKey of [
+      'jobs/nova-job-11111111-2222-4333-8444-555555555555/clip.mp4',
+      'commissioning/r2-check-short.txt',
+      'commissioning/r2-check-' + 'a'.repeat(32) + '.mp4',
+      'commissioning/other-' + 'a'.repeat(32) + '.txt',
+      'commissioning/r2-check-' + 'a'.repeat(32) + '.txt/extra',
+    ]) {
+      for (const action of ['verify', 'delete']) {
+        const bodyText = JSON.stringify(action === 'verify'
+          ? { action, key: badKey, sha256: 'b'.repeat(64), length: 1 }
+          : { action, key: badKey });
+        const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+          rawBody: bodyText,
+          headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+        });
+        assert.equal(res.status, 400, `${action} key ${badKey} -> ${res.status} ${res.text.slice(0, 120)}`);
+        assert.equal(res.json.error, 'invalid_key');
+      }
+    }
+  });
+
+  test('r2-check verify refuses a malformed expected hash/length', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    for (const bad of [
+      { action: 'verify', key: KEY, sha256: 'not-hex', length: 1 },
+      { action: 'verify', key: KEY, sha256: 'b'.repeat(64) },
+      { action: 'verify', key: KEY, length: 1 },
+    ]) {
+      const bodyText = JSON.stringify(bad);
+      const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+        rawBody: bodyText,
+        headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+      });
+      assert.equal(res.status, 400, `expected 400, got ${res.status} ${res.text.slice(0, 120)}`);
+      assert.equal(res.json.error, 'invalid_expected');
+    }
+  });
+
+  test('r2-check verify with unreachable R2 fails closed 502 (dummy credentials)', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    const bodyText = JSON.stringify({ action: 'verify', key: KEY, sha256: 'b'.repeat(64), length: 1 });
+    const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+      rawBody: bodyText,
+      headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+    });
+    assert.equal(res.status, 502, `expected 502, got ${res.status} ${res.text.slice(0, 200)}`);
+    assert.equal(res.json.error, 'r2-verify-failed');
+  });
+
+  test('r2-check delete with unreachable R2 fails closed 502 (dummy credentials)', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    const bodyText = JSON.stringify({ action: 'delete', key: KEY });
+    const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+      rawBody: bodyText,
+      headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+    });
+    assert.equal(res.status, 502, `expected 502, got ${res.status} ${res.text.slice(0, 200)}`);
+    assert.equal(res.json.error, 'r2-delete-failed');
+  });
+});

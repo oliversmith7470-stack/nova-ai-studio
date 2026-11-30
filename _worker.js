@@ -6020,6 +6020,115 @@ async function handleR2Delete(request, env) {
   return respond(200, { deleted: out.deleted, absent: !!out.absent, key });
 }
 
+// POST /internal/r2-check — R2 pre-GPU proof diagnostic (Claude verdict
+// 30 Nov 2026, §D pre-GPU R2 proof protocol). Owner-authorised,
+// internal API-secret auth only (same two-secret auth as
+// /internal/r2-delete). Narrow scope: keys are restricted to
+// commissioning/r2-check-<32 hex>.txt, minted by the Worker itself on
+// "presign" — the caller can never mint a PUT for an arbitrary key.
+// Actions:
+//   presign -> { presigned: true, key, uploadUrl } (the URL is returned
+//     to the authorised caller only; never logged)
+//   verify  -> { exists, length, sha256, sha256Match } via signed HEAD
+//   delete  -> { deleted, absent } via presigned DELETE
+// The presigned PUT is minted with the same production signing code,
+// configuration and bucket as the poller upload path. The Worker never
+// sees the test payload; the caller PUTs it over HTTPS using the URL
+// exactly as returned.
+async function handleR2Check(request, env) {
+  const respond = (status, data) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  if (request.method !== "POST") {
+    return respond(405, { error: "method_not_allowed" });
+  }
+  const raw = await readRawBody(request);
+  if (raw.error) {
+    return respond(raw.error.status, { error: raw.error.message });
+  }
+  const auth = await verifyInternalAuth(request, env, raw.text);
+  if (!auth.ok) {
+    console.error("[NOVA] r2-check: internal auth failed step=" + auth.step);
+    return respond(401, { error: "unauthorised" });
+  }
+  let parsed;
+  try {
+    parsed = parseStrictJson(raw.text);
+  } catch {
+    return respond(400, { error: "invalid_json" });
+  }
+  const body = parsed.value;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return respond(400, { error: "invalid_body" });
+  }
+  const action = typeof body.action === "string" ? body.action : "";
+  if (action !== "presign" && action !== "verify" && action !== "delete") {
+    return respond(400, { error: "invalid_action" });
+  }
+  if (!r2Endpoint(env)) {
+    return respond(503, { error: "r2-unavailable" });
+  }
+  const CHECK_KEY_RE = /^commissioning\/r2-check-[0-9a-f]{32}\.txt$/;
+  if (action === "presign") {
+    const rand = [...crypto.getRandomValues(new Uint8Array(16))]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const key = "commissioning/r2-check-" + rand + ".txt";
+    const uploadUrl = await r2PresignedUrl(env, "PUT", key, 300);
+    if (!uploadUrl) {
+      return respond(503, { error: "r2-unavailable" });
+    }
+    return respond(200, { presigned: true, key, uploadUrl });
+  }
+  const key = typeof body.key === "string" ? body.key : "";
+  if (!CHECK_KEY_RE.test(key)) {
+    return respond(400, { error: "invalid_key" });
+  }
+  if (action === "verify") {
+    const wantSha = typeof body.sha256 === "string" ? body.sha256 : "";
+    const wantLen = typeof body.length === "number" ? body.length : -1;
+    if (!/^[0-9a-f]{64}$/i.test(wantSha) || wantLen < 0) {
+      return respond(400, { error: "invalid_expected" });
+    }
+    let head;
+    try {
+      head = await r2HeadObject(env, key);
+    } catch (err) {
+      console.error("[NOVA] r2-check verify: R2 HEAD failed:", err && err.message);
+      return respond(502, { error: "r2-verify-failed" });
+    }
+    if (!head.exists) {
+      return respond(200, { exists: false, key });
+    }
+    return respond(200, {
+      exists: true,
+      key,
+      length: head.contentLength,
+      sha256: head.sha256,
+      sha256Match:
+        head.sha256 !== null &&
+        head.sha256.toLowerCase() === wantSha.toLowerCase() &&
+        head.contentLength === wantLen
+    });
+  }
+  let out;
+  try {
+    out = await r2DeleteObject(env, key);
+  } catch (err) {
+    console.error("[NOVA] r2-check delete: R2 DELETE failed:", err && err.message);
+    return respond(502, { error: "r2-delete-failed" });
+  }
+  if (out.error) {
+    return respond(503, { error: "r2-unavailable" });
+  }
+  return respond(200, { deleted: out.deleted, absent: !!out.absent, key });
+}
+
 // --------------------------------------------------------------- Router
 // /api/* goes to the NOVA handlers; everything else serves the
 // static assets, exactly as the Pages static hosting did before.
@@ -6110,6 +6219,9 @@ export default {
     }
     if (url.pathname === "/internal/r2-delete") {
       return handleR2Delete(request, env);
+    }
+    if (url.pathname === "/internal/r2-check") {
+      return handleR2Check(request, env);
     }
     if (url.pathname === "/api/csp-report") {
       return handleCspReport(request, env);
