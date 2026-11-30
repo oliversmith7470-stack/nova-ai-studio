@@ -263,6 +263,13 @@ export class KaggleCliTransport {
   // (the <jobId>.report.json the notebook writes). Returns the parsed
   // report object. Throws when the report is missing or unparseable —
   // the executor records the poll error and retries next interval.
+  // `kaggle kernels output -p` preserves the kernel's working-dir
+  // layout, so the report may sit in a subdirectory (the LTX executor
+  // writes to /kaggle/working/output/): the search is recursive and
+  // the newest report wins (a re-run overwrites, never appends). The
+  // clip is normalized into the download root (see
+  // normalizeClipToRoot) so the consumer's flat scan of this dir finds
+  // it.
   async output(kernelId) {
     if (typeof kernelId !== 'string' || kernelId.length === 0) {
       throw new Error('KaggleCliTransport.output requires a kernel id');
@@ -270,7 +277,7 @@ export class KaggleCliTransport {
     const dir = path.join(this.outputRoot, kernelId.replace(/[^A-Za-z0-9_.-]/g, '_'));
     fs.mkdirSync(dir, { recursive: true });
     await this._run(['kernels', 'output', '-p', dir, kernelId]);
-    const reportFiles = fs.readdirSync(dir).filter((f) => f.endsWith('.report.json'));
+    const reportFiles = findFilesRecursive(dir, '.report.json');
     if (reportFiles.length === 0) {
       throw new Error(`kaggle kernels output for ${kernelId} contains no .report.json`);
     }
@@ -285,6 +292,70 @@ export class KaggleCliTransport {
     } catch {
       throw new Error(`kaggle kernels output for ${kernelId} has an unparseable report (${reportPath})`);
     }
+    normalizeClipToRoot(dir, reportPath, parsed);
     return parsed;
+  }
+}
+
+// Recursively collect files ending in `suffix` under `root`, as paths
+// relative to `root`. Symlinked directories are not followed (a
+// download tree must not loop).
+function findFilesRecursive(root, suffix) {
+  const found = [];
+  const walk = (current) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && entry.name.endsWith(suffix)) {
+        found.push(path.relative(root, full));
+      }
+    }
+  };
+  walk(root);
+  return found;
+}
+
+// Resolve the rendered clip relative to the report's own directory and
+// copy it into the download root when it is not already there. The
+// consumer (poller dispatchScene) finds the clip by a flat scan of
+// this dir, so the transport guarantees that layout: the report's
+// output.path is the Kaggle-side path (e.g.
+// /kaggle/working/output/<job>.mp4), never the local one — the local
+// file sits next to the report. Without a usable output.path, fall
+// back to the single .mp4 next to the report. Best effort only: a
+// missing clip is NOT an error here — the consumer reports
+// "contains no MP4" if there is none.
+function normalizeClipToRoot(dir, reportPath, parsed) {
+  const reportDir = path.join(dir, path.dirname(reportPath));
+  let clipName = null;
+  const outPath = parsed?.output?.path;
+  if (typeof outPath === 'string' && outPath.length > 0) {
+    clipName = path.basename(outPath);
+  }
+  let clipSrc = clipName !== null ? path.join(reportDir, clipName) : null;
+  if (clipSrc === null || !fs.existsSync(clipSrc)) {
+    let siblings = [];
+    try {
+      siblings = fs.readdirSync(reportDir).filter((f) => f.toLowerCase().endsWith('.mp4')).sort();
+    } catch {
+      siblings = [];
+    }
+    if (siblings.length === 0) return;
+    clipSrc = path.join(reportDir, siblings[0]);
+    clipName = siblings[0];
+  }
+  const clipDst = path.join(dir, clipName);
+  if (clipSrc === clipDst) return;
+  try {
+    fs.copyFileSync(clipSrc, clipDst);
+  } catch {
+    // Best effort only: the consumer reports a missing clip itself.
   }
 }

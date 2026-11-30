@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { mkdtemp, rm, readFile, writeFile, mkdir, chmod } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile, mkdir, chmod, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
 import { KaggleCliTransport, kaggleCredentialPresent, kaggleUsername } from '../src/kaggle-transport.js';
@@ -20,7 +20,9 @@ const FAKE_ENV = {
 // A stub `kaggle` CLI: answers `kernels push/status/output` with canned
 // output and records every invocation in $STUB_LOG. Behaviour is driven
 // by $STUB_MODE: ok | push-fail | status-error | status-garbage |
-// output-no-report | output-bad-report.
+// output-no-report | output-bad-report | output-nested |
+// output-nested-no-path | output-nested-no-clip |
+// output-nested-two-reports.
 const STUB_SCRIPT = `#!/bin/sh
 echo "$@" >> "$STUB_LOG"
 case "$1 $2" in
@@ -57,6 +59,32 @@ case "$1 $2" in
     case "$STUB_MODE" in
       "output-no-report") exit 0 ;;
       "output-bad-report") echo "{not json" > "$dir/nova-job-stub.report.json"; exit 0 ;;
+      "output-nested")
+        mkdir -p "$dir/output"
+        echo '{"jobId":"nova-job-stub","status":"completed","peak_vram_gib":12.64,"output":{"path":"/kaggle/working/output/nova-job-stub.mp4","size_bytes":14,"sha256":"deadbeef"}}' > "$dir/output/nova-job-stub.report.json"
+        printf 'fake-mp4-bytes' > "$dir/output/nova-job-stub.mp4"
+        exit 0
+        ;;
+      "output-nested-no-path")
+        mkdir -p "$dir/output"
+        echo '{"jobId":"nova-job-stub","status":"completed","peak_vram_gib":12.64}' > "$dir/output/nova-job-stub.report.json"
+        printf 'fake-mp4-bytes' > "$dir/output/nova-job-stub.mp4"
+        exit 0
+        ;;
+      "output-nested-no-clip")
+        mkdir -p "$dir/output"
+        echo '{"jobId":"nova-job-stub","status":"completed","peak_vram_gib":12.64,"output":{"path":"/kaggle/working/output/nova-job-stub.mp4"}}' > "$dir/output/nova-job-stub.report.json"
+        exit 0
+        ;;
+      "output-nested-two-reports")
+        echo '{"jobId":"old-flat","status":"completed"}' > "$dir/old-flat.report.json"
+        touch -t 202601010000 "$dir/old-flat.report.json"
+        mkdir -p "$dir/output"
+        echo '{"jobId":"new-nested","status":"completed","output":{"path":"/kaggle/working/output/new-nested.mp4"}}' > "$dir/output/new-nested.report.json"
+        touch -t 202611300000 "$dir/output/new-nested.report.json"
+        printf 'new-clip-bytes' > "$dir/output/new-nested.mp4"
+        exit 0
+        ;;
       *) echo '{"jobId":"nova-job-stub","status":"completed","peak_vram_gib":12.64}' > "$dir/nova-job-stub.report.json"; exit 0 ;;
     esac
     ;;
@@ -153,6 +181,64 @@ test('output with an unparseable report is an error', async (t) => {
     () => transport.output('test-owner/nova-gpu-cloud-nova-job-stub'),
     /unparseable report/,
   );
+});
+
+// -- output() correction (M2-P correction 4 re-run, 30 Nov 2026) --------
+// `kaggle kernels output -p` preserves the kernel's working-dir layout:
+// the LTX executor writes its report + clip to /kaggle/working/output/,
+// so the download tree has them one level down (output/<job>.report.json
+// + output/<job>.mp4). The 30 Nov proof run failed on exactly this: the
+// old flat scan found no report at the top level although the download
+// had succeeded (reproduced live 30 Nov ~09:22 WAT,
+// job nova-job-a4de40fb-dce9-4d68-ae74-a705ef434f0c, kernel
+// oliversmithh/nova-gpu-cloud-job-f946a210-632a). The transport now
+// searches recursively and normalizes the clip into the download root
+// (the poller's flat scan of the root is the consumer). The report's
+// output.path is the Kaggle-side path; the local clip sits next to the
+// report.
+
+test('output finds a nested report and normalizes the clip to the download root', async (t) => {
+  const { env, dir } = await makeStub(t, 'output-nested');
+  const transport = makeTransport(env, { outputRoot: path.join(dir, 'out') });
+  const report = await transport.output('test-owner/nova-gpu-cloud-nova-job-stub');
+  assert.equal(report.jobId, 'nova-job-stub');
+  assert.equal(report.status, 'completed');
+  assert.equal(report.peak_vram_gib, 12.64);
+  const kernelDir = path.join(dir, 'out', 'test-owner_nova-gpu-cloud-nova-job-stub');
+  const rootFiles = await readdir(kernelDir);
+  assert.ok(rootFiles.includes('nova-job-stub.mp4'), 'clip copied to the download root');
+  assert.equal(await readFile(path.join(kernelDir, 'nova-job-stub.mp4'), 'utf8'), 'fake-mp4-bytes');
+});
+
+test('output without output.path falls back to the .mp4 next to the report', async (t) => {
+  const { env, dir } = await makeStub(t, 'output-nested-no-path');
+  const transport = makeTransport(env, { outputRoot: path.join(dir, 'out') });
+  const report = await transport.output('test-owner/nova-gpu-cloud-nova-job-stub');
+  assert.equal(report.jobId, 'nova-job-stub');
+  const kernelDir = path.join(dir, 'out', 'test-owner_nova-gpu-cloud-nova-job-stub');
+  const rootFiles = await readdir(kernelDir);
+  assert.ok(rootFiles.includes('nova-job-stub.mp4'), 'clip copied to the download root');
+});
+
+test('output with a nested report and no clip still returns the report (no throw)', async (t) => {
+  const { env, dir } = await makeStub(t, 'output-nested-no-clip');
+  const transport = makeTransport(env, { outputRoot: path.join(dir, 'out') });
+  const report = await transport.output('test-owner/nova-gpu-cloud-nova-job-stub');
+  assert.equal(report.jobId, 'nova-job-stub');
+  const kernelDir = path.join(dir, 'out', 'test-owner_nova-gpu-cloud-nova-job-stub');
+  const rootFiles = await readdir(kernelDir);
+  assert.ok(!rootFiles.some((f) => f.toLowerCase().endsWith('.mp4')), 'no clip copied when none exists');
+});
+
+test('output with several reports takes the newest across subdirectories', async (t) => {
+  const { env, dir } = await makeStub(t, 'output-nested-two-reports');
+  const transport = makeTransport(env, { outputRoot: path.join(dir, 'out') });
+  const report = await transport.output('test-owner/nova-gpu-cloud-nova-job-stub');
+  assert.equal(report.jobId, 'new-nested');
+  const kernelDir = path.join(dir, 'out', 'test-owner_nova-gpu-cloud-nova-job-stub');
+  const rootFiles = await readdir(kernelDir);
+  assert.ok(rootFiles.includes('new-nested.mp4'), 'newest report clip copied to the download root');
+  assert.equal(await readFile(path.join(kernelDir, 'new-nested.mp4'), 'utf8'), 'new-clip-bytes');
 });
 
 test('a missing kaggle binary is a configuration error, never a success', async (t) => {
