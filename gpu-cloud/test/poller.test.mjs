@@ -18,6 +18,8 @@ import path from 'node:path';
 import {
   Poller,
   PollerFatalError,
+  UploadError,
+  VerificationError,
   loadConfig,
   loadSecrets,
   executorJobId,
@@ -25,6 +27,7 @@ import {
   validateClip,
   POLLER_KEY_ID,
   POLLER_ID,
+  PULL_UPLOAD_CONTENT_TYPE,
   MAX_CLIP_BYTES,
 } from '../src/poller/poller.mjs';
 import { ApiStateStore } from '../src/api-server/state-store.js';
@@ -119,18 +122,24 @@ function makeClaim({ jobId, hash = HASH, scenes = null, prompt = PROMPT } = {}) 
     },
     lease_until: Date.now() + 900000,
     heartbeat_interval_ms: 300000,
-    upload_url: `https://r2.test/jobs/${id}/clip.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256`,
-    upload_expires_at: Date.now() + 12 * 3600 * 1000,
   };
 }
 
 // Fake Worker: routes GET /internal/jobs/next + POST
 // /internal/jobs/:id/result, records result bodies. `next` is the
 // queue of poll responses ('none' | claim object | status number).
-function makeFakeWorker({ next = [] } = {}) {
+// Correction-4 options: `preflight` ('pass' | 'fail', + `failedCheck`)
+// answers the preflight state; `doneQueue` stages [{ status, detail }]
+// responses for done posts; `putResults` stages [{ status, body }]
+// responses for R2 PUTs.
+function makeFakeWorker({ next = [], preflight, failedCheck, doneQueue: doneQueueOpt, putResults: putResultsOpt } = {}) {
   const results = [];
   const calls = [];
+  const mints = [];
   const queue = [...next];
+  const doneQueue = doneQueueOpt ? [...doneQueueOpt] : [];
+  const putResults = putResultsOpt ? [...putResultsOpt] : [];
+  let mintCounter = 0;
   const fetchImpl = async (url, init = {}) => {
     const method = init.method ?? 'GET';
     calls.push({ url, method });
@@ -149,6 +158,47 @@ function makeFakeWorker({ next = [] } = {}) {
     if (m && method === 'POST') {
       const body = JSON.parse(init.body);
       results.push({ jobId: m[1], body });
+      // Correction-4 flow: the poller mints AFTER hashing, then PUTs,
+      // then verifies. The fake answers the upload-ready mint (a fresh
+      // upload identity each time) and the preflight the same way the
+      // Worker does, so the poller's state machine is exercised end to
+      // end. `doneQueue` lets a test stage 409s before a 200.
+      if (body.state === 'upload-ready') {
+        mintCounter += 1;
+        const uploadId = mintCounter.toString(16).padStart(32, '0');
+        const r2Key = `jobs/${m[1]}/${uploadId}/clip.mp4`;
+        const mint = {
+          job_id: m[1],
+          state: 'upload-ready',
+          upload_id: uploadId,
+          r2_key: r2Key,
+          upload_url: `https://r2.test/${r2Key}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=900&X-Amz-Signature=${'a'.repeat(64)}`,
+          upload_expires_at: Date.now() + 900000,
+          content_type: PULL_UPLOAD_CONTENT_TYPE,
+          clip_sha256: body.clip_sha256,
+          clip_bytes: body.clip_bytes,
+        };
+        mints.push(mint);
+        return { status: 200, json: async () => mint, text: async () => JSON.stringify(mint) };
+      }
+      if (body.state === 'preflight') {
+        const outcome = preflight ?? 'pass';
+        const payload = {
+          job_id: m[1],
+          state: 'preflight',
+          preflight: outcome,
+          checks: { credentials: true, bucket: outcome === 'pass', mint: outcome === 'pass', put: outcome === 'pass', verify: outcome === 'pass', cleanup: outcome === 'pass' },
+          failed_check: outcome === 'pass' ? null : (failedCheck ?? 'put'),
+          flags: { personal: true, public: false },
+        };
+        return { status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+      }
+      if (body.state === 'done' && doneQueue.length > 0) {
+        const next = doneQueue.shift();
+        const payload = next.status === 200 ? { ok: true } : { error: 'clip-mismatch', detail: next.detail };
+        const text = JSON.stringify(payload);
+        return { status: next.status, json: async () => payload, text: async () => text };
+      }
       return { status: 200, json: async () => ({ job_id: m[1], state: body.state }), text: async () => '' };
     }
     // R2 presigned PUT: record the headers + stream the body to a hash.
@@ -163,11 +213,15 @@ function makeFakeWorker({ next = [] } = {}) {
       const bytes = Buffer.concat(chunks);
       const sha = createHash('sha256').update(bytes).digest('hex');
       calls.push({ url, method: 'PUT-recorded', headers: init.headers, bytes: bytes.length, sha256: sha });
+      if (putResults.length > 0) {
+        const next = putResults.shift();
+        return { status: next.status, json: async () => ({}), text: async () => next.body ?? '' };
+      }
       return { status: 200, json: async () => ({}), text: async () => '' };
     }
     return { status: 404, json: async () => ({}), text: async () => '' };
   };
-  return { fetchImpl, results, calls };
+  return { fetchImpl, results, calls, mints };
 }
 
 // Fake transport + executor. `behaviour` controls the kernel lifecycle.
@@ -207,12 +261,12 @@ function writeSceneClip(config, kernelId, bytes = Buffer.from('fake-mp4-bytes'))
   return p;
 }
 
-function makePoller(t, { configOverrides = {}, apiStateSetup = {}, workerNext = [], kaggle = {}, validateClipImpl = null } = {}) {
+function makePoller(t, { configOverrides = {}, apiStateSetup = {}, workerNext = [], workerOptions = {}, kaggle = {}, validateClipImpl = null } = {}) {
   const dir = tempDir(t);
   const configPath = writeConfig(dir, configOverrides);
   const config = loadConfig(configPath);
   const { apiState, licenceRecord, permit } = makeApiState(dir, apiStateSetup);
-  const worker = makeFakeWorker({ next: workerNext });
+  const worker = makeFakeWorker({ next: workerNext, ...workerOptions });
   const fake = makeFakeKaggle(kaggle);
   const poller = new Poller({
     config,
@@ -352,7 +406,11 @@ test('processClaim: no permit leaves the job claimed (no result, no dispatch)', 
     configOverrides: { leaseMs: 2000, heartbeatIntervalMs: 1000 },
   });
   await poller.processClaim(makeClaim());
-  assert.equal(worker.results.length, 0, 'no result posted — the watchdog requeues');
+  // The preflight runs (and passes) before the permit wait, so its
+  // result is posted — but nothing else is: no failure, no dispatch,
+  // and the watchdog requeues the still-claimed job.
+  assert.equal(worker.results.filter((r) => r.body.state !== 'preflight').length, 0, 'no result posted except the preflight — the watchdog requeues');
+  assert.ok(worker.results.some((r) => r.body.state === 'preflight'), 'the preflight ran before the permit wait');
   assert.equal(fake.calls.length, 0, 'nothing dispatched without a permit');
 });
 
@@ -391,6 +449,16 @@ test('processClaim: happy path consumes the permit, renders, uploads, posts done
   assert.equal(done.clip_sha256, put.sha256);
   assert.equal(done.clip_bytes, clipBytes.length);
   assert.ok(worker.results.some((r) => r.body.state === 'rendering'), 'heartbeat posted');
+  // Correction-4 flow: the preflight ran before the GPU dispatch, the
+  // mint was requested AFTER the clip was hashed, and done carries the
+  // upload-identity key the PUT actually used.
+  assert.ok(worker.results.some((r) => r.body.state === 'preflight'), 'preflight posted before dispatch');
+  const mint = worker.results.find((r) => r.body.state === 'upload-ready').body;
+  assert.equal(mint.clip_sha256, done.clip_sha256);
+  assert.equal(mint.clip_bytes, clipBytes.length);
+  assert.match(worker.mints[0].r2_key, new RegExp(`^jobs/${claim.job.job_id}/[0-9a-f]{32}/clip\\.mp4$`));
+  assert.equal(done.r2_key, worker.mints[0].r2_key);
+  assert.ok(put.url.startsWith(`https://r2.test/${worker.mints[0].r2_key}?`), 'PUT used the minted URL, not a claim-time URL');
   void dir;
 });
 
@@ -448,6 +516,173 @@ test('processClaim: two scenes render two kernels and concatenate into one clip'
   const expectedBytes = Buffer.concat([fs.readFileSync(clip0), fs.readFileSync(clip1)]);
   assert.equal(done.clip_bytes, expectedBytes.length);
   assert.equal(done.clip_sha256, createHash('sha256').update(expectedBytes).digest('hex'));
+});
+
+// -- processClaim: correction-4 upload paths -------------------------------
+
+test('processClaim: preflight failure leaves the job claimed, nothing dispatched', async (t) => {
+  const { apiState, poller, worker, fake } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    workerOptions: { preflight: 'fail', failedCheck: 'put' },
+  });
+  await poller.processClaim(makeClaim());
+  assert.equal(worker.results.length, 1, 'only the preflight result is posted');
+  assert.equal(worker.results[0].body.state, 'preflight');
+  assert.equal(fake.calls.length, 0, 'no GPU work starts after a failed preflight');
+  // The permit is NOT consumed — the watchdog can requeue the job and
+  // the next attempt retries the preflight, not the GPU.
+  const stillOk = commissioningAuthorised(apiState, {
+    jobCanonicalHash: HASH, origin: 'nova', keyId: 'worker',
+    checkpointSha256: CHECKPOINT_SHA256, nowMs: Date.now(),
+  });
+  assert.equal(stillOk.ok, true);
+});
+
+test('processClaim: signature mismatch stops without retry', async (t) => {
+  const { config, poller, worker } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    workerOptions: {
+      putResults: [{ status: 403, body: '<?xml version="1.0"?><Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message></Error>' }],
+    },
+  });
+  const claim = makeClaim();
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  const puts = worker.calls.filter((c) => c.method === 'PUT-recorded');
+  assert.equal(puts.length, 1, 'a signature defect is never retried on the same contract');
+  const failed = worker.results.find((r) => r.body.state === 'failed');
+  assert.ok(failed, 'the job reports the diagnostic failure');
+  assert.match(failed.body.error, /upload-signature-failed/, 'the failure names the signature defect');
+  assert.equal(worker.results.some((r) => r.body.state === 'done'), false);
+});
+
+test('processClaim: transient 500 retries the PUT and succeeds', async (t) => {
+  const { config, poller, worker } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    workerOptions: { putResults: [{ status: 500, body: 'Internal Server Error' }, { status: 200 }] },
+  });
+  const claim = makeClaim();
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  const puts = worker.calls.filter((c) => c.method === 'PUT-recorded');
+  assert.equal(puts.length, 2, 'the transient PUT is retried on the same URL');
+  assert.equal(puts[0].url, puts[1].url, 'a transient retry reuses the same signed URL');
+  assert.ok(worker.results.some((r) => r.body.state === 'done'), 'the job completes');
+});
+
+test('processClaim: expired URL re-mints and succeeds', async (t) => {
+  const { config, poller, worker } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    workerOptions: { putResults: [{ status: 403, body: 'Request has expired' }] },
+  });
+  const claim = makeClaim();
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  const mints = worker.results.filter((r) => r.body.state === 'upload-ready');
+  assert.equal(mints.length, 2, 'the expired URL is re-minted once');
+  assert.notEqual(worker.mints[0].r2_key, worker.mints[1].r2_key, 'the retry mints a fresh upload identity');
+  const puts = worker.calls.filter((c) => c.method === 'PUT-recorded');
+  assert.equal(puts.length, 2);
+  assert.notEqual(puts[0].url, puts[1].url, 'the retry uses the fresh URL');
+  const done = worker.results.find((r) => r.body.state === 'done').body;
+  assert.equal(done.r2_key, worker.mints[1].r2_key, 'done carries the key that was actually uploaded');
+});
+
+test('processClaim: repeated transient failures fail safely after the bound', async (t) => {
+  const { config, poller, worker } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    workerOptions: { putResults: [{ status: 500, body: 'boom' }, { status: 500, body: 'boom' }, { status: 500, body: 'boom' }, { status: 500, body: 'boom' }] },
+  });
+  const claim = makeClaim();
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  const puts = worker.calls.filter((c) => c.method === 'PUT-recorded');
+  assert.equal(puts.length, 3, 'PUT attempts are bounded (3), never an unlimited loop');
+  const failed = worker.results.find((r) => r.body.state === 'failed');
+  assert.ok(failed, 'a failed result was posted');
+  assert.match(failed.body.error, /R2 upload failed: 500/, 'the failure preserves the R2 status');
+  assert.equal(worker.results.some((r) => r.body.state === 'done'), false);
+});
+
+test('processClaim: done 409 not-found retries, then succeeds', async (t) => {
+  const { config, poller, worker } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    workerOptions: { doneQueue: [{ status: 409, detail: 'clip not found in R2' }, { status: 409, detail: 'clip not found in R2' }, { status: 200 }] },
+  });
+  const claim = makeClaim();
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  const dones = worker.results.filter((r) => r.body.state === 'done');
+  assert.equal(dones.length, 3, 'verification is retried within the bounded window');
+  assert.equal(worker.results.some((r) => r.body.state === 'failed'), false);
+});
+
+test('processClaim: done 409 mismatch fails without retry', async (t) => {
+  const { config, poller, worker } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    workerOptions: { doneQueue: [{ status: 409, detail: 'stored sha256 does not match the expected clip hash' }] },
+  });
+  const claim = makeClaim();
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  const dones = worker.results.filter((r) => r.body.state === 'done');
+  assert.equal(dones.length, 1, 'a verification mismatch is never retried');
+  const failed = worker.results.find((r) => r.body.state === 'failed');
+  assert.ok(failed, 'the job reports the verification failure');
+  assert.match(failed.body.error, /clip-verification-failed/);
+});
+
+// -- hashClip + uploadClip classification (unit) ---------------------------
+
+test('hashClip: returns the sha256 + byte count of a clip file', async (t) => {
+  const { dir, poller } = makePoller(t, { apiStateSetup: { licence: true } });
+  const p = path.join(dir, 'clip.mp4');
+  const bytes = Buffer.from('some-clip-bytes');
+  fs.writeFileSync(p, bytes);
+  const { sha256, bytes: n } = await poller.hashClip(p);
+  assert.equal(sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(n, bytes.length);
+});
+
+test('uploadClip: classifies signature, expired, transient and http failures', async (t) => {
+  const { dir, poller } = makePoller(t, { apiStateSetup: { licence: true } });
+  const p = path.join(dir, 'clip.mp4');
+  fs.writeFileSync(p, Buffer.from('clip'));
+  const sha = createHash('sha256').update('clip').digest('hex');
+  // Drain the clip read-stream the way a real PUT would: uploadClip
+  // hands fetchImpl an fs stream, and a stub that never consumes it
+  // leaves the open pending until the test's temp dir is gone (ENOENT
+  // after the test ends).
+  const drain = async (init) => {
+    const stream = init?.body;
+    if (stream && typeof stream.on === 'function') {
+      await new Promise((resolve) => { stream.on('data', () => {}); stream.on('end', resolve); stream.on('error', resolve); });
+    }
+  };
+  const stub = (status, body = '') => async (url, init) => { await drain(init); return { status, text: async () => body }; };
+  const throwing = async (url, init) => { await drain(init); throw new Error('socket hang up'); };
+  // uploadClip(clipPath, uploadUrl, sha256) uses this.fetchImpl, so
+  // swap the instance's fetchImpl per case. assert.rejects resolves
+  // to undefined here, so capture the error with a try/catch helper.
+  async function expectUploadError(fetch) {
+    poller.fetchImpl = fetch;
+    try {
+      await poller.uploadClip(p, 'https://r2.test/x', sha);
+      assert.fail('expected an UploadError');
+    } catch (err) {
+      assert.ok(err instanceof UploadError, `expected UploadError, got ${err}`);
+      return err;
+    }
+  }
+  assert.equal((await expectUploadError(stub(403, '<Error><Code>SignatureDoesNotMatch</Code></Error>'))).kind, 'signature');
+  assert.equal((await expectUploadError(stub(403, 'Request has expired'))).kind, 'expired');
+  assert.equal((await expectUploadError(stub(403, 'AccessDenied'))).kind, 'signature');
+  assert.equal((await expectUploadError(stub(500, 'boom'))).kind, 'transient');
+  assert.equal((await expectUploadError(stub(429, 'Slow Down'))).kind, 'transient');
+  assert.equal((await expectUploadError(stub(400, 'Bad Request'))).kind, 'http');
+  assert.equal((await expectUploadError(throwing)).kind, 'transient');
+  poller.fetchImpl = stub(200);
+  assert.equal(await poller.uploadClip(p, 'https://r2.test/x', sha), undefined, 'a 200 resolves with no error');
 });
 
 // -- real clip validation ----------------------------------------------------

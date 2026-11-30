@@ -1,10 +1,12 @@
 // NOVA AI Studio — VM job poller (pull model, design v1 §5).
 //
 // Long-polls the Worker's GET /internal/jobs/next, claims a job,
-// dispatches it through the EXISTING LTX Kaggle executor, uploads the
-// rendered clip to R2 via the claim's presigned PUT, and posts the
-// result to POST /internal/jobs/:id/result. One poller, one job, one
-// GPU session — it never holds more than one job at a time.
+// runs the upload preflight, dispatches it through the EXISTING LTX
+// Kaggle executor, hashes the rendered clip, mints a presigned PUT for
+// that hash (POST result { state: 'upload-ready' }), uploads it to R2
+// under the corrected contract, and posts the result to POST
+// /internal/jobs/:id/result. One poller, one job, one GPU session —
+// it never holds more than one job at a time.
 //
 // Authorisation boundary: the WORKER is the boundary (owner-token gate
 // at enqueue). Before dispatch the poller enforces, in order:
@@ -43,8 +45,10 @@
 //
 // Multi-scene jobs render one kernel per scene; the scene MP4s are
 // concatenated with ffmpeg (same codec/fps from the same pipeline, so
-// -c copy is safe) into the single job clip the Worker expects at
-// jobs/<job_id>/clip.mp4. A single-scene job uploads its MP4 directly.
+// -c copy is safe) into the single job clip, which is uploaded to the
+// Worker-minted upload-identity key
+// jobs/<job_id>/<upload_id>/clip.mp4. A single-scene job uploads its
+// MP4 directly.
 //
 // Secrets: the poller secret pair (NOVA_POLLER_SECRET /
 // NOVA_POLLER_SIGNING_SECRET) arrives from the environment (the systemd
@@ -91,6 +95,43 @@ export const MAX_CLIP_BYTES = 500 * 1024 * 1024; // Worker cap (design §3.3)
 export const KAGGLE_POLL_INTERVAL_MS = 60_000; // CLI is rate-limited
 export const KERNEL_BACKSTOP_MS = 12 * 3600 * 1000; // Kaggle GPU session limit
 export const PERMIT_WAIT_MARGIN_MS = 60_000; // stop heartbeating this far before lease end
+
+// Upload contract (correction-4 strengthened recovery, Claude verdict
+// 30 Nov 2026) — the Worker and the poller agree on exactly one
+// contract. The poller hashes the clip FIRST, asks the Worker for a
+// presigned PUT minted for THAT hash (POST result { state:
+// 'upload-ready' }), then PUTs with exactly the signed headers
+// (Content-Type: video/mp4, x-amz-meta-sha256: <clip sha256>). R2
+// rejects any x-amz-* header not in SignedHeaders, so the poller must
+// never improvise headers after the URL is minted. A job is done only
+// after the Worker verifies the stored object.
+export const PULL_UPLOAD_CONTENT_TYPE = 'video/mp4'; // the one fixed Content-Type the contract signs
+export const UPLOAD_MAX_PUT_ATTEMPTS = 3; // total PUT attempts per upload identity (first try + 2 bounded retries)
+export const UPLOAD_MAX_MINTS = 2; // total upload-ready mints per job (first mint + 1 re-mint on an expired URL)
+export const UPLOAD_RETRY_DELAYS_MS = [1000, 2000]; // backoff between PUT retries (via sleepImpl, so tests run instantly)
+export const DONE_VERIFY_MAX_ATTEMPTS = 3; // done POST attempts when the object is missing at verification
+export const DONE_VERIFY_RETRY_DELAY_MS = 2000; // backoff between done re-verifications
+
+// Classified upload failure (Correction E). The kind decides the
+// response — a signature defect is NEVER retried; a transient failure
+// is retried with bounded backoff; an expired URL is re-minted once.
+export class UploadError extends Error {
+  // kind: 'signature' | 'expired' | 'transient' | 'http' | 'mint'
+  constructor(kind, message) {
+    super(message);
+    this.name = 'UploadError';
+    this.kind = kind;
+  }
+}
+
+// Verification failure at `done` (Correction C): the stored object did
+// not verify — the clip is rejected, never marked done.
+export class VerificationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'VerificationError';
+  }
+}
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -568,7 +609,21 @@ export class Poller {
       await this.postResult(jobId, { state: 'failed', error: 'licence-undetermined' });
       return;
     }
-    // 4. Commissioning permit (binds the claimed canonical hash). A
+    // 4. Upload preflight (Correction D): verify the COMPLETE upload
+    // pipeline before any GPU work is spent. Runs BEFORE the permit
+    // wait on purpose — a preflight failure burns nothing, so the job
+    // is left claimed for the watchdog to requeue and a later re-claim
+    // re-runs the preflight. (A preflight run minutes before the
+    // upload is a fail-fast gate, not a guarantee — the upload itself
+    // still fails loudly, with failure-specific handling, if R2 breaks
+    // in between.)
+    const preflight = await this.runUploadPreflight(jobId);
+    if (!preflight.ok) {
+      this.log('error', 'upload-preflight-failed', `job=${jobId} reason=${preflight.reason} (leaving claimed for the watchdog)`);
+      return;
+    }
+    this.log('info', 'upload-preflight-pass', `job=${jobId}`);
+    // 5. Commissioning permit (binds the claimed canonical hash). A
     // missing permit is waited for, never a failure.
     const permitRes = await this.waitForPermit(claim, claimedAtMs);
     if (!permitRes.ok) {
@@ -588,7 +643,7 @@ export class Poller {
     }
     this.log('info', 'permit-consumed', `job=${jobId} permit=${permit.permit_id}`);
 
-    // 5. Render each scene (resume-or-push per scene), then assemble
+    // 6. Render each scene (resume-or-push per scene), then assemble
     // the job clip and upload it.
     const manifest = getStagingManifest(LTX_MODEL_ID, 'official');
     const sceneClips = [];
@@ -606,7 +661,12 @@ export class Poller {
       await this.postResult(jobId, { state: 'failed', error: String(err?.message ?? err).slice(0, 200) });
       return;
     }
-    // Assemble (multi-scene) + validate + upload + done.
+    // Assemble (multi-scene) + validate + upload state machine + done.
+    // Upload states (Correction B, §2): hashing -> upload-ready
+    // (mint) -> uploading -> uploaded -> verifying -> done | failed.
+    // DONE is terminal only after the Worker verifies the stored
+    // object; an unverified upload is never a completed clip, and a
+    // verification failure is never silently converted into success.
     try {
       fs.mkdirSync(this.config.outputRoot, { recursive: true });
       const jobClip = sceneClips.length === 1
@@ -626,11 +686,28 @@ export class Poller {
         await this.postResult(jobId, { state: 'failed', error: 'clip-too-large' });
         return;
       }
-      const { sha256, bytes } = await this.uploadClip(jobClip, claim.upload_url);
-      this.log('info', 'clip-uploaded', `job=${jobId} bytes=${bytes} sha256=${sha256.slice(0, 12)}…`);
-      await this.postResult(jobId, { state: 'done', clip_sha256: sha256, clip_bytes: bytes });
+      this.log('info', 'upload-state', `job=${jobId} state=hashing`);
+      const { sha256, bytes } = await this.hashClip(jobClip);
+      const uploaded = await this.uploadClipWithRetry(jobId, jobClip, sha256, bytes);
+      this.log('info', 'clip-uploaded', `job=${jobId} bytes=${bytes} sha256=${sha256.slice(0, 12)}… key=${uploaded.r2Key}`);
+      this.log('info', 'upload-state', `job=${jobId} state=verifying`);
+      await this.postDoneWithRetry(jobId, { clip_sha256: sha256, clip_bytes: bytes, r2_key: uploaded.r2Key });
+      this.log('info', 'upload-state', `job=${jobId} state=done`);
       this.log('info', 'job-done', `job=${jobId}`);
     } catch (err) {
+      if (err instanceof UploadError && err.kind === 'signature') {
+        // A signature mismatch is a diagnostic failure, never a retry:
+        // the upload contract is wrong — retrying the same PUT would
+        // 403 forever. Preserve the evidence in the job's error.
+        this.log('error', 'upload-signature-failed', `job=${jobId} ${err.message}`);
+        await this.postResult(jobId, { state: 'failed', error: `upload-signature-failed: ${err.message}`.slice(0, 200) });
+        return;
+      }
+      if (err instanceof VerificationError) {
+        this.log('error', 'clip-verification-failed', `job=${jobId} ${err.message}`);
+        await this.postResult(jobId, { state: 'failed', error: `clip-verification-failed: ${err.message}`.slice(0, 200) });
+        return;
+      }
       this.log('error', 'upload-or-done-failed', `job=${jobId} ${err?.message ?? err}`);
       await this.postResult(jobId, { state: 'failed', error: String(err?.message ?? err).slice(0, 200) });
     }
@@ -721,11 +798,64 @@ export class Poller {
     return clipPath;
   }
 
-  // Upload the job clip to the claim's presigned PUT URL. Streams the
-  // file (never loads a 500 MB clip into RAM) and returns
-  // { sha256, bytes }. The x-amz-meta-sha256 header is what the Worker
-  // verifies at `done` — it must match the uploaded bytes exactly.
-  async uploadClip(clipPath, uploadUrl) {
+  // Run the upload preflight (Correction D) for a claimed job.
+  // Returns { ok: true, checks } when the Worker reports preflight
+  // 'pass', or { ok: false, reason, checks? } otherwise. Never throws
+  // for a failed preflight — only a transport error is reported as a
+  // failure. Either way the job is left claimed (the preflight is a
+  // fail-fast gate, and a failed gate must never fail the job).
+  async runUploadPreflight(jobId) {
+    let res;
+    try {
+      res = await this.postResult(jobId, { state: 'preflight' });
+    } catch (err) {
+      return { ok: false, reason: `preflight-call-failed: ${err?.message ?? err}` };
+    }
+    if (res.preflight === 'pass') {
+      return { ok: true, checks: res.checks ?? null };
+    }
+    return {
+      ok: false,
+      reason: `preflight-failed: ${res.failed_check ?? 'unknown'}`,
+      checks: res.checks ?? null
+    };
+  }
+
+  // Ask the Worker to mint a presigned PUT for a hashed clip
+  // (Correction A + fix (b)). The Worker mints a fresh upload identity
+  // and a short-lived URL with host + content-type + x-amz-meta-sha256
+  // signed. Returns the mint { uploadId, r2Key, uploadUrl,
+  // uploadExpiresAt }. Throws UploadError('mint', ...) on a bad
+  // response or a non-200 — a mint failure is a contract failure, not
+  // something a PUT retry can fix.
+  async requestUploadReady(jobId, sha256, bytes) {
+    let res;
+    try {
+      res = await this.postResult(jobId, { state: 'upload-ready', clip_sha256: sha256, clip_bytes: bytes });
+    } catch (err) {
+      throw new UploadError('mint', `upload-ready failed: ${err?.message ?? err}`);
+    }
+    const fail = (why) => {
+      throw new UploadError('mint', `upload-ready mint invalid: ${why}`);
+    };
+    if (typeof res.upload_url !== 'string' || !res.upload_url.startsWith('https://')) fail('no upload_url');
+    if (typeof res.r2_key !== 'string' || !/^jobs\/[^/]+\/[0-9a-f]{32}\/clip\.mp4$/.test(res.r2_key)) fail('bad r2_key');
+    if (typeof res.upload_id !== 'string' || !/^[0-9a-f]{32}$/.test(res.upload_id)) fail('bad upload_id');
+    if (res.content_type !== PULL_UPLOAD_CONTENT_TYPE) fail('bad content_type');
+    if (typeof res.clip_sha256 !== 'string' || res.clip_sha256.toLowerCase() !== sha256.toLowerCase()) fail('sha256 mismatch');
+    if (res.clip_bytes !== bytes) fail('bytes mismatch');
+    return {
+      uploadId: res.upload_id,
+      r2Key: res.r2_key,
+      uploadUrl: res.upload_url,
+      uploadExpiresAt: res.upload_expires_at ?? null
+    };
+  }
+
+  // Hash a clip file (streamed, never loaded whole) and return
+  // { sha256, bytes }. The hash is computed BEFORE upload so the
+  // presigned PUT can be minted for exactly this hash.
+  async hashClip(clipPath) {
     const hash = createHash('sha256');
     const bytes = await new Promise((resolve, reject) => {
       let n = 0;
@@ -734,22 +864,136 @@ export class Poller {
       stream.on('end', () => resolve(n));
       stream.on('error', reject);
     });
-    const sha256 = hash.digest('hex');
-    const res = await this.fetchImpl(uploadUrl, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'video/mp4',
-        'x-amz-meta-sha256': sha256,
-      },
-      body: fs.createReadStream(clipPath),
-      duplex: 'half',
-      signal: AbortSignal.timeout(this.config.clientTimeoutMs * 4),
-    });
-    if (res.status !== 200 && res.status !== 204) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`R2 upload failed: ${res.status} ${text.slice(0, 200)}`);
+    return { sha256: hash.digest('hex'), bytes };
+  }
+
+  // Upload the job clip to a presigned PUT URL (ONE attempt). Streams
+  // the file (never loads a 500 MB clip into RAM) with EXACTLY the
+  // signed headers — Content-Type: video/mp4 and x-amz-meta-sha256:
+  // <sha256>. Any other header would break R2's signature check. The
+  // x-amz-meta-sha256 header is what the Worker verifies at `done` —
+  // it must match the uploaded bytes exactly.
+  // Throws a classified UploadError (Correction E):
+  //  - 'signature': 403 SignatureDoesNotMatch (or any other 403) —
+  //    the contract is wrong; NEVER retry the same PUT.
+  //  - 'expired': 403 with an expiry message — the URL expired; the
+  //    caller re-mints (bounded).
+  //  - 'transient': network error, 429, or 5xx — bounded backoff retry.
+  //  - 'http': any other 4xx — a client error a retry cannot fix.
+  async uploadClip(clipPath, uploadUrl, sha256) {
+    let res;
+    try {
+      res = await this.fetchImpl(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': PULL_UPLOAD_CONTENT_TYPE,
+          'x-amz-meta-sha256': sha256,
+        },
+        body: fs.createReadStream(clipPath),
+        duplex: 'half',
+        signal: AbortSignal.timeout(this.config.clientTimeoutMs * 4),
+      });
+    } catch (err) {
+      throw new UploadError('transient', `R2 upload failed: network error: ${err?.message ?? err}`);
     }
-    return { sha256, bytes };
+    if (res.status === 200 || res.status === 204) return;
+    const text = await res.text().catch(() => '');
+    const body = text.slice(0, 200);
+    if (res.status === 403) {
+      if (/expired/i.test(body)) {
+        throw new UploadError('expired', `R2 upload failed: 403 ${body}`);
+      }
+      throw new UploadError('signature', `R2 upload failed: 403 ${body}`);
+    }
+    if (res.status === 429 || res.status >= 500) {
+      throw new UploadError('transient', `R2 upload failed: ${res.status} ${body}`);
+    }
+    throw new UploadError('http', `R2 upload failed: ${res.status} ${body}`);
+  }
+
+  // Upload with the bounded, failure-specific retry policy
+  // (Corrections B + E). State machine: upload-ready (mint) ->
+  // uploading -> uploaded. The SAME upload identity (key + sha256) is
+  // retried only for transient failures; an expired URL is re-minted
+  // once (a NEW upload identity — the clip bytes + hash are unchanged,
+  // so `done` verifies the new key); a signature failure aborts
+  // immediately. Returns { r2Key } — the key the PUT actually landed
+  // on, which `done` must verify.
+  async uploadClipWithRetry(jobId, jobClip, sha256, bytes) {
+    let mints = 0;
+    let ready = null;
+    const mint = async () => {
+      if (mints >= UPLOAD_MAX_MINTS) {
+        throw new UploadError('mint', `upload-ready mint budget exhausted (${UPLOAD_MAX_MINTS})`);
+      }
+      this.log('info', 'upload-state', `job=${jobId} state=upload-ready mint=${mints + 1}`);
+      ready = await this.requestUploadReady(jobId, sha256, bytes);
+      mints += 1;
+      return ready;
+    };
+    await mint();
+    for (let attempt = 1; attempt <= UPLOAD_MAX_PUT_ATTEMPTS; attempt++) {
+      this.log('info', 'upload-state', `job=${jobId} state=uploading attempt=${attempt}/${UPLOAD_MAX_PUT_ATTEMPTS} key=${ready.r2Key}`);
+      try {
+        await this.uploadClip(jobClip, ready.uploadUrl, sha256);
+        this.log('info', 'upload-state', `job=${jobId} state=uploaded key=${ready.r2Key}`);
+        return { r2Key: ready.r2Key };
+      } catch (err) {
+        if (!(err instanceof UploadError)) throw err;
+        if (err.kind === 'signature' || err.kind === 'http' || err.kind === 'mint') throw err;
+        if (err.kind === 'expired') {
+          if (attempt >= UPLOAD_MAX_PUT_ATTEMPTS) throw err;
+          this.log('warn', 'upload-url-expired', `job=${jobId} re-minting (attempt ${attempt})`);
+          await mint();
+          continue;
+        }
+        // transient: bounded backoff, same URL (same identity —
+        // same bytes + same meta to the same key is idempotent).
+        if (attempt >= UPLOAD_MAX_PUT_ATTEMPTS) throw err;
+        const delay = UPLOAD_RETRY_DELAYS_MS[attempt - 1] ?? UPLOAD_RETRY_DELAYS_MS[UPLOAD_RETRY_DELAYS_MS.length - 1];
+        this.log('warn', 'upload-retry', `job=${jobId} kind=transient attempt=${attempt} retrying in ${delay}ms`);
+        await this.sleepImpl(delay);
+      }
+    }
+    throw new UploadError('transient', `R2 upload failed: PUT attempts exhausted (${UPLOAD_MAX_PUT_ATTEMPTS})`);
+  }
+
+  // Post `done`, with bounded re-verification when the object is
+  // missing at verification time (Correction E). A 'clip not found'
+  // 409 is retried (the PUT may still be settling); a sha256 / length
+  // / key mismatch is a verification failure and is NEVER retried —
+  // the clip is rejected. Throws VerificationError on a mismatch, or
+  // a plain Error on any other failure.
+  async postDoneWithRetry(jobId, body) {
+    for (let attempt = 1; attempt <= DONE_VERIFY_MAX_ATTEMPTS; attempt++) {
+      let res;
+      try {
+        res = await this.workerCall('POST', `/internal/jobs/${jobId}/result`, { state: 'done', ...body });
+      } catch (err) {
+        throw new Error(`POST result done for ${jobId} failed: ${err?.message ?? err}`);
+      }
+      if (res.status === 200) return res.json();
+      const text = await res.text().catch(() => '');
+      let detail = '';
+      try {
+        detail = JSON.parse(text).detail ?? '';
+      } catch {
+        // non-JSON body — detail stays empty
+      }
+      if (res.status === 409 && /clip not found/i.test(detail)) {
+        if (attempt >= DONE_VERIFY_MAX_ATTEMPTS) {
+          throw new VerificationError(`clip not found in R2 after ${DONE_VERIFY_MAX_ATTEMPTS} verifications`);
+        }
+        this.log('warn', 'done-verify-retry', `job=${jobId} attempt=${attempt} detail=${detail} retrying in ${DONE_VERIFY_RETRY_DELAY_MS}ms`);
+        await this.sleepImpl(DONE_VERIFY_RETRY_DELAY_MS);
+        continue;
+      }
+      if (res.status === 409) {
+        throw new VerificationError(`clip verification failed: ${detail || text.slice(0, 200)}`);
+      }
+      throw new Error(`POST result done for ${jobId} returned ${res.status}: ${text.slice(0, 200)}`);
+    }
+    throw new VerificationError(`clip not found in R2 after ${DONE_VERIFY_MAX_ATTEMPTS} verifications`);
   }
 }
 

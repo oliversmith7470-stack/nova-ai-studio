@@ -1604,7 +1604,35 @@ const PULL_HEARTBEAT_MS = 5 * 60 * 1000; // poller heartbeat interval
 const PULL_HEARTBEAT_STALE_MS = 15 * 60 * 1000; // watchdog: heartbeat older than this is stale
 const PULL_MAX_ATTEMPTS = 3; // claims before dead-letter
 const PULL_JOB_EXPIRY_MS = 24 * 60 * 60 * 1000; // queued job expires after 24 h
-const PULL_UPLOAD_URL_TTL_SEC = 12 * 60 * 60; // presigned PUT expiry (12 h, executor backstop)
+const PULL_UPLOAD_URL_TTL_SEC = 12 * 60 * 60; // presigned PUT expiry (12 h, executor backstop) — RETIRED 30 Nov 2026 (correction-4 strengthened recovery): the claim-time PUT URL is no longer minted; see PULL_UPLOAD_READY_TTL_SEC. Kept only so older deploys' references fail loudly, not silently.
+// Upload contract (correction-4 strengthened recovery, Claude verdict
+// 30 Nov 2026). The Worker and the poller agree on exactly ONE upload
+// contract — the poller must never improvise headers after the URL is
+// minted:
+//  - Object key: Worker-generated, unique per upload attempt:
+//    jobs/<job_id>/<upload_id>/clip.mp4 (upload_id = 32 random hex).
+//    A retry mints a NEW upload_id, so it can never overwrite a
+//    different clip's expected output, and `done` can never be
+//    satisfied by a stale object from another attempt.
+//  - HTTP method: PUT.
+//  - SHA-256: computed by the poller BEFORE upload, from the clip
+//    bytes, and attested when it asks for the URL.
+//  - Signed headers (all three): host, content-type, x-amz-meta-sha256.
+//    The poller MUST send exactly Content-Type: video/mp4 and
+//    x-amz-meta-sha256: <clip sha256>. R2 rejects any x-amz-* header
+//    that is NOT in SignedHeaders (proven 30 Nov 2026: a PUT carrying
+//    x-amz-meta-sha256 on a host-only-signed URL 403s
+//    SignatureDoesNotMatch), so the URL is minted AFTER the clip is
+//    hashed — the hash is known at signing time.
+//  - URL expiry: short-lived (15 min).
+//  - Completion: a job is done only after the Worker verifies the
+//    stored object (verifyClipObject); a PUT 200 alone completes
+//    nothing.
+const PULL_UPLOAD_CONTENT_TYPE = "video/mp4"; // the one fixed Content-Type the upload contract signs
+const PULL_UPLOAD_READY_TTL_SEC = 15 * 60; // upload-ready presigned PUT expiry (15 min)
+const PULL_UPLOAD_ID_RE = /^[0-9a-f]{32}$/; // upload_id shape (32 random hex)
+const PULL_CLIP_KEY_RE = /^jobs\/([^/]+)\/([0-9a-f]{32})\/clip\.mp4$/; // clip key shape; group 1 = job id, group 2 = upload id
+const PULL_CLIP_MAX_AGE_MS = 24 * 60 * 60 * 1000; // a clip object older than this cannot be the current upload (staleness bound)
 const PULL_DOWNLOAD_URL_TTL_SEC = 15 * 60; // presigned GET expiry (15 min)
 const PULL_POLLER_MIN_INTERVAL_MS = 5000; // ≥ 1 poll per 5 s per poller id (429 above it)
 const PULL_MAX_CLIP_BYTES = 500 * 1024 * 1024; // design cap: 500 MB per clip
@@ -2176,12 +2204,20 @@ function r2Endpoint(env) {
 }
 
 // Mint a presigned URL for one R2 object. method is "PUT" (poller upload)
-// or "GET" (browser download). extraQuery adds signed query params
-// (e.g. response-content-disposition for downloads). Returns the URL
-// string, or null when R2 is not configured. Only "host" is a signed
-// header, so the poller may add Content-Type / x-amz-meta-* headers to
-// the PUT freely.
-async function r2PresignedUrl(env, method, key, expiresInSec, extraQuery) {
+// or "GET" (browser download) or "DELETE" (backstop). extraQuery adds
+// signed query params (e.g. response-content-disposition for downloads).
+// signedHeaders is an optional [{ name, value }] list of headers to
+// include in SignedHeaders IN ADDITION to "host" — their values are
+// part of the canonical request, so the caller MUST send exactly these
+// values on the request. R2 rejects any x-amz-* header that is NOT in
+// SignedHeaders (proven 30 Nov 2026: PUT + x-amz-meta-sha256 on a
+// host-only-signed URL 403s SignatureDoesNotMatch, while AWS ignores
+// unsigned headers) — so a PUT that carries x-amz-meta-sha256 MUST be
+// minted with it signed; the old comment claiming the poller "may add
+// Content-Type / x-amz-meta-* headers to the PUT freely" was FALSE on
+// R2 and is corrected here. Returns the URL string, or null when R2 is
+// not configured.
+async function r2PresignedUrl(env, method, key, expiresInSec, extraQuery, signedHeaders) {
   const ep = r2Endpoint(env);
   if (!ep) return null;
   const now = new Date();
@@ -2189,12 +2225,21 @@ async function r2PresignedUrl(env, method, key, expiresInSec, extraQuery) {
   const datestamp = amzdate.slice(0, 8);
   const scope = datestamp + "/auto/s3/aws4_request";
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");
+  // SignedHeaders: "host" always, plus any caller-supplied headers,
+  // sorted lowercase per SigV4. Header names are lowercased; values are
+  // used verbatim (ours contain no whitespace to normalise).
+  const extra = (signedHeaders || [])
+    .filter((h) => h && typeof h.name === "string" && typeof h.value === "string")
+    .map((h) => ({ name: h.name.toLowerCase(), value: h.value }));
+  const signedNames = ["host", ...extra.map((h) => h.name)].sort();
+  const headerValues = new Map([["host", ep.host], ...extra.map((h) => [h.name, h.value])]);
+  const canonicalHeaders = signedNames.map((n) => n + ":" + headerValues.get(n) + "\n").join("");
   const params = {
     "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
     "X-Amz-Credential": ep.accessKey + "/" + scope,
     "X-Amz-Date": amzdate,
     "X-Amz-Expires": String(expiresInSec),
-    "X-Amz-SignedHeaders": "host",
+    "X-Amz-SignedHeaders": signedNames.join(";"),
     ...(extraQuery || {})
   };
   const canonicalQuery = Object.keys(params)
@@ -2205,8 +2250,8 @@ async function r2PresignedUrl(env, method, key, expiresInSec, extraQuery) {
     method,
     "/" + PULL_R2_BUCKET + "/" + encodedKey,
     canonicalQuery,
-    "host:" + ep.host + "\n",
-    "host",
+    canonicalHeaders,
+    signedNames.join(";"),
     "UNSIGNED-PAYLOAD"
   ].join("\n");
   const stringToSign = [
@@ -2272,8 +2317,353 @@ async function r2HeadObject(env, key) {
     sha256: res.headers.get("x-amz-meta-sha256") || null,
     contentLength: res.headers.get("Content-Length")
       ? Number(res.headers.get("Content-Length"))
+      : null,
+    // Last-Modified (ms since epoch, or null when the header is absent
+    // or unparsable) — the strict verifier uses it for the staleness
+    // bound.
+    lastModified: res.headers.get("Last-Modified")
+      ? Date.parse(res.headers.get("Last-Modified"))
       : null
   };
+}
+
+// Strict clip verification (Correction C, Claude verdict 30 Nov 2026).
+// The `done` state requires ALL of these — a PUT 200 alone completes
+// nothing:
+//  - key: the exact upload-identity key minted for THIS upload
+//    (jobs/<jobId>/<32-hex upload_id>/clip.mp4). A stale object from
+//    another attempt lives at a different key and can never satisfy
+//    this check; a key for another job, or the retired fixed key, is
+//    rejected outright.
+//  - exists: a FRESH signed HEAD taken here, at verification time.
+//    No cached verification result is ever accepted — every `done`
+//    re-verifies live.
+//  - length: Content-Length equals the expected clip bytes.
+//  - sha256: the stored x-amz-meta-sha256 equals the expected hash.
+//  - fresh: Last-Modified is present, not from the future (beyond
+//    5 minutes of clock skew), and not older than PULL_CLIP_MAX_AGE_MS
+//    — an object older than that cannot be this upload (the key is
+//    random and was minted minutes ago).
+// Metadata is NOT treated as proof of the bytes on its own: the binding
+// between the stored meta and the uploaded bytes is established by R2
+// itself (one PUT carries headers + body together) plus the unique key
+// and the fresh HEAD. Where independent content proof is required —
+// the preflight and the commissioning diagnostic — the object bytes
+// are downloaded and hashed (r2GetObjectSha256); the production `done`
+// path cannot do that (a 500 MB download+hash does not fit a Worker),
+// so it verifies meta + length on the unique key instead.
+// Returns { ok: true, checks } or { ok: false, checks, reason } where
+// reason names the first failing check. `head` is the live HEAD result
+// (returned so the caller can log the checks without re-HEADing).
+async function verifyClipObject(env, { key, jobId, sha256, bytes }) {
+  const checks = { key: false, exists: false, length: false, sha256: false, fresh: false };
+  const m = typeof key === "string" ? key.match(PULL_CLIP_KEY_RE) : null;
+  if (!m || m[1] !== jobId) {
+    return { ok: false, checks, reason: "key mismatch" };
+  }
+  checks.key = true;
+  if (!/^[0-9a-f]{64}$/i.test(sha256 || "")) {
+    return { ok: false, checks, reason: "invalid expected sha256" };
+  }
+  if (!Number.isInteger(bytes) || bytes <= 0 || bytes > PULL_MAX_CLIP_BYTES) {
+    return { ok: false, checks, reason: "invalid expected bytes" };
+  }
+  let head;
+  try {
+    head = await r2HeadObject(env, key);
+  } catch (e) {
+    return { ok: false, checks, reason: "verification failed", error: e && e.message, head: null };
+  }
+  if (!head.exists) {
+    return { ok: false, checks, reason: "clip not found", head };
+  }
+  checks.exists = true;
+  if (head.contentLength !== bytes) {
+    return { ok: false, checks, reason: "byte length mismatch", head };
+  }
+  checks.length = true;
+  if (head.sha256 === null || head.sha256.toLowerCase() !== sha256.toLowerCase()) {
+    return { ok: false, checks, reason: "sha256 mismatch", head };
+  }
+  checks.sha256 = true;
+  const nowMs = Date.now();
+  const lm = head.lastModified;
+  if (
+    typeof lm !== "number" || Number.isNaN(lm) ||
+    lm > nowMs + 5 * 60 * 1000 ||
+    nowMs - lm > PULL_CLIP_MAX_AGE_MS
+  ) {
+    return { ok: false, checks, reason: "stale object", head };
+  }
+  checks.fresh = true;
+  return { ok: true, checks, head };
+}
+
+// Download one R2 object and hash its bytes (independent content
+// proof, Correction C). Signed GET, streamed through SHA-256 — the
+// body is never held whole in memory. Only for SMALL objects
+// (maxBytes cap, default 1 MB): the commissioning/preflight test
+// objects are bytes-long, and a Worker must never pull a production
+// clip. Returns { sha256, bytes } or throws on transport/other-status
+// errors; { exists: false } on 404.
+async function r2GetObjectSha256(env, key, maxBytes = 1024 * 1024) {
+  const ep = r2Endpoint(env);
+  if (!ep) return { exists: false, error: "r2-unconfigured" };
+  const url = await r2PresignedUrl(env, "GET", key, 60);
+  if (!url) return { exists: false, error: "r2-unavailable" };
+  const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
+  if (res.status === 404) return { exists: false };
+  if (res.status !== 200) {
+    throw new Error("R2 GET failed: " + res.status);
+  }
+  // Fail fast on a declared length above the cap — never pull a large
+  // object into the Worker at all.
+  const declared = res.headers.get("Content-Length")
+    ? Number(res.headers.get("Content-Length"))
+    : null;
+  if (declared !== null && declared > maxBytes) {
+    return { exists: true, error: "content_too_large", bytes: declared };
+  }
+  const hash = await sha256HexStream(res.body, maxBytes);
+  if (hash.bytes > maxBytes) {
+    return { exists: true, error: "content_too_large", bytes: hash.bytes };
+  }
+  return { exists: true, sha256: hash.hex, bytes: hash.bytes };
+}
+
+// Stream a ReadableStream through SHA-256. Returns { hex, bytes }.
+// The chunks are concatenated for a single crypto.subtle digest (the
+// API has no incremental hash) — callers cap the object size
+// (r2GetObjectSha256's maxBytes, 1 MB by default) so this stays small.
+// Throws "content_too_large" if the stream exceeds maxBytes mid-read.
+async function sha256HexStream(body, maxBytes = 1024 * 1024) {
+  const reader = body.getReader();
+  const chunks = [];
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    bytes += value.byteLength;
+    if (bytes > maxBytes) {
+      try { await reader.cancel(); } catch { /* best-effort */ }
+      throw new Error("content_too_large");
+    }
+  }
+  const all = new Uint8Array(bytes);
+  let off = 0;
+  for (const c of chunks) {
+    all.set(c, off);
+    off += c.byteLength;
+  }
+  const digest = await crypto.subtle.digest("SHA-256", all);
+  return { hex: bytesToHex(new Uint8Array(digest)), bytes };
+}
+
+// Signed ListBucket probe: GET /<bucket>/?list-type=2&max-keys=1
+// with header auth (the r2HeadObject signing shape). Returns true on
+// HTTP 200 — the bucket exists and the credentials can list it.
+// Throws on transport/other-status errors.
+async function r2BucketAccessible(env) {
+  const ep = r2Endpoint(env);
+  if (!ep) return false;
+  const now = new Date();
+  const amzdate = sigV4AmzDate(now);
+  const datestamp = amzdate.slice(0, 8);
+  const scope = datestamp + "/auto/s3/aws4_request";
+  const emptyHash = await sha256Hex("");
+  const canonicalRequest = [
+    "GET",
+    "/" + PULL_R2_BUCKET + "/",
+    "list-type=2&max-keys=1",
+    "host:" + ep.host + "\n",
+    "host",
+    emptyHash
+  ].join("\n");
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzdate,
+    scope,
+    await sha256Hex(canonicalRequest)
+  ].join("\n");
+  const signature = await sigV4Sign(ep.secretKey, datestamp, stringToSign);
+  const url = "https://" + ep.host + "/" + PULL_R2_BUCKET + "/?list-type=2&max-keys=1";
+  const res = await fetch(url, {
+    headers: {
+      Authorization:
+        "AWS4-HMAC-SHA256 Credential=" + ep.accessKey + "/" + scope +
+        ", SignedHeaders=host, Signature=" + signature,
+      "X-Amz-Date": amzdate,
+      "X-Amz-Content-Sha256": emptyHash
+    },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (res.status === 200) return true;
+  if (res.status === 403 || res.status === 404) return false;
+  throw new Error("R2 ListBucket failed: " + res.status);
+}
+
+// Upload preflight (Correction D, Claude verdict 30 Nov 2026).
+// Verifies the COMPLETE upload pipeline from the Pages runtime before
+// any GPU work is spent — not just that the credentials exist. Runs
+// Worker-side (the poller holds no R2 credentials and cannot call the
+// internal diagnostic route): bucket access -> mint a presigned PUT
+// under the exact corrected contract -> PUT a tiny known payload ->
+// HEAD-verify -> GET+hash the content -> DELETE the test object ->
+// report the current activation flags. No flag is ever written by the
+// preflight. Returns { preflight: 'pass'|'fail', checks, flags,
+// failedCheck? }. A failing check is RECORDED, never thrown — the
+// caller decides what to do. The test key lives under commissioning/
+// (Worker-generated, random), so the caller can never steer the
+// preflight at an arbitrary key, and the 1-day lifecycle rule cleans
+// up any object a failed cleanup leaves behind.
+async function r2UploadPreflight(env) {
+  const checks = {
+    credentials: false,
+    bucket: false,
+    presign: false,
+    signedContract: false,
+    put: false,
+    verify: false,
+    content: false,
+    cleanup: false,
+    flags: false
+  };
+  const flags = {
+    personal: personalProductionActivated(env),
+    public: publicProductionActivated(env)
+  };
+  // The flags check passes by construction: nothing in this function
+  // writes a flag anywhere — the values are reported so the caller can
+  // assert they are unchanged (both false outside an authorised
+  // activation).
+  checks.flags = true;
+  if (!r2Endpoint(env)) {
+    return { preflight: "fail", checks, flags, failedCheck: "credentials" };
+  }
+  checks.credentials = true;
+  const payload = "nova-r2-preflight\n";
+  const payloadSha = await sha256Hex(payload);
+  const payloadLen = new TextEncoder().encode(payload).length;
+  const rand = [...crypto.getRandomValues(new Uint8Array(16))]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const key = "commissioning/r2-preflight-" + rand + ".txt";
+  const cleanupBestEffort = async () => {
+    try {
+      await r2DeleteObject(env, key);
+    } catch {
+      // best-effort only; the lifecycle rule is the backstop
+    }
+  };
+  let bucketOk = false;
+  try {
+    bucketOk = await r2BucketAccessible(env);
+  } catch (e) {
+    return { preflight: "fail", checks, flags, failedCheck: "bucket", error: e && e.message };
+  }
+  if (!bucketOk) {
+    return { preflight: "fail", checks, flags, failedCheck: "bucket" };
+  }
+  checks.bucket = true;
+  let uploadUrl = null;
+  try {
+    uploadUrl = await r2PresignedUrl(env, "PUT", key, 300, null, [
+      { name: "content-type", value: "text/plain" },
+      { name: "x-amz-meta-sha256", value: payloadSha }
+    ]);
+  } catch (e) {
+    return { preflight: "fail", checks, flags, failedCheck: "presign", error: e && e.message };
+  }
+  if (!uploadUrl) {
+    return { preflight: "fail", checks, flags, failedCheck: "presign" };
+  }
+  checks.presign = true;
+  const signed = new URL(uploadUrl).searchParams
+    .get("X-Amz-SignedHeaders")
+    .split(";");
+  if (
+    !signed.includes("host") ||
+    !signed.includes("content-type") ||
+    !signed.includes("x-amz-meta-sha256")
+  ) {
+    return { preflight: "fail", checks, flags, failedCheck: "signedContract" };
+  }
+  checks.signedContract = true;
+  let putRes;
+  try {
+    putRes = await fetch(uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "text/plain",
+        "x-amz-meta-sha256": payloadSha
+      },
+      body: payload,
+      signal: AbortSignal.timeout(30000)
+    });
+  } catch (e) {
+    await cleanupBestEffort();
+    return { preflight: "fail", checks, flags, failedCheck: "put", error: e && e.message };
+  }
+  if (putRes.status !== 200 && putRes.status !== 204) {
+    await cleanupBestEffort();
+    return { preflight: "fail", checks, flags, failedCheck: "put", status: putRes.status };
+  }
+  checks.put = true;
+  let head;
+  try {
+    head = await r2HeadObject(env, key);
+  } catch (e) {
+    await cleanupBestEffort();
+    return { preflight: "fail", checks, flags, failedCheck: "verify", error: e && e.message };
+  }
+  if (
+    !head.exists ||
+    head.sha256 === null ||
+    head.sha256.toLowerCase() !== payloadSha ||
+    head.contentLength !== payloadLen
+  ) {
+    await cleanupBestEffort();
+    return { preflight: "fail", checks, flags, failedCheck: "verify" };
+  }
+  checks.verify = true;
+  let content;
+  try {
+    content = await r2GetObjectSha256(env, key);
+  } catch (e) {
+    await cleanupBestEffort();
+    return { preflight: "fail", checks, flags, failedCheck: "content", error: e && e.message };
+  }
+  if (
+    !content.exists ||
+    content.error ||
+    content.sha256 !== payloadSha ||
+    content.bytes !== payloadLen
+  ) {
+    await cleanupBestEffort();
+    return { preflight: "fail", checks, flags, failedCheck: "content" };
+  }
+  checks.content = true;
+  let del;
+  try {
+    del = await r2DeleteObject(env, key);
+  } catch (e) {
+    return { preflight: "fail", checks, flags, failedCheck: "cleanup", error: e && e.message };
+  }
+  if (!del.deleted && !del.absent) {
+    return { preflight: "fail", checks, flags, failedCheck: "cleanup" };
+  }
+  let after;
+  try {
+    after = await r2HeadObject(env, key);
+  } catch (e) {
+    return { preflight: "fail", checks, flags, failedCheck: "cleanup", error: e && e.message };
+  }
+  if (after.exists) {
+    return { preflight: "fail", checks, flags, failedCheck: "cleanup" };
+  }
+  checks.cleanup = true;
+  return { preflight: "pass", checks, flags };
 }
 
 // Delete one R2 object (storage-runner backstop, design §4.4 — the
@@ -5505,10 +5895,13 @@ async function handleCspReport(request, env) {
 // GET /internal/jobs/next — long-poll claim (design §3.2).
 // The poller holds the connection up to 30 s (hold query param,
 // default 30 s, max 30 s), re-checking every 2 s. A claim is a single
-// atomic UPDATE...RETURNING (claimNextJob). The presigned PUT URL is
-// minted only AFTER a claim succeeds, so a claim never strands a job
-// without an upload path; R2 must be configured or the call fails
-// closed (503 r2-unavailable) with no claim taken. A stale-claim sweep
+// atomic UPDATE...RETURNING (claimNextJob). No presigned PUT URL is
+// minted at claim time (correction-4 strengthened recovery): the URL
+// is minted after the clip is rendered and hashed, via POST result
+// { state: 'upload-ready' }, because the corrected contract signs the
+// clip's x-amz-meta-sha256. R2 must still be configured or the call
+// fails closed (503 r2-unavailable) with no claim taken, so a claim
+// never strands a job without an upload path. A stale-claim sweep
 // runs at claim time (the Pages cron cannot exist — see
 // handleScheduled). The poller must poll at most once per 5 s per
 // poller id (429 above it). 204 when nothing is queued after the hold.
@@ -5642,23 +6035,14 @@ async function handlePullNext(request, env) {
     attempt: latestAttempts.get(s.index) || 1
   }));
 
-  const r2Key = "jobs/" + claimed.job_id + "/clip.mp4";
-  const uploadUrl = await r2PresignedUrl(
-    env,
-    "PUT",
-    r2Key,
-    PULL_UPLOAD_URL_TTL_SEC
-  );
-  if (!uploadUrl) {
-    // R2 vanished between the pre-check and the mint: release the claim.
-    await db
-      .prepare(
-        "UPDATE pull_queue SET state = 'queued', claimed_by = NULL, claimed_at = NULL, lease_until = NULL, heartbeat_at = NULL, updated_at = ? WHERE job_id = ? AND state = 'claimed'"
-      )
-      .bind(Date.now(), claimed.job_id)
-      .run();
-    return respond(503, { error: "r2-unavailable" });
-  }
+  // The claim response carries NO upload URL. The presigned PUT is
+  // minted AFTER the clip is rendered and hashed (POST result
+  // { state: 'upload-ready' }) — the corrected contract signs the
+  // clip's x-amz-meta-sha256, which is unknowable at claim time, and a
+  // 12-hour host-only-signed URL would be dead surface that invites
+  // exactly the signature mismatch this correction fixes. R2 must still
+  // be configured before any claim (checked above) so a claim never
+  // strands a job without an upload path.
   return respond(200, {
     job: {
       job_id: claimed.job_id,
@@ -5673,16 +6057,16 @@ async function handlePullNext(request, env) {
       checkpoint_sha256: CHECKPOINT_SHA256
     },
     lease_until: Date.now() + PULL_LEASE_MS,
-    heartbeat_interval_ms: PULL_HEARTBEAT_MS,
-    upload_url: uploadUrl,
-    upload_expires_at: Date.now() + PULL_UPLOAD_URL_TTL_SEC * 1000
+    heartbeat_interval_ms: PULL_HEARTBEAT_MS
   });
 }
 
 // POST /internal/jobs/:id/result — poller result + heartbeat
 // (design §3.3). States: rendering (heartbeat, extends the lease),
-// done (clip verified in R2, then the job completes), failed (the job
-// fails). The claimed_by poller must match the caller, else 409. A
+// upload-ready (mint the corrected presigned PUT after hashing),
+// preflight (run the upload preflight before GPU work), done (clip
+// verified in R2, then the job completes), failed (the job fails). The
+// claimed_by poller must match the caller, else 409. A
 // terminal queue row (done/failed/dead) accepts no further result.
 async function handlePullResult(request, env, jobId) {
   const respond = (status, data) =>
@@ -5719,7 +6103,14 @@ async function handlePullResult(request, env, jobId) {
     return respond(400, { error: "invalid_body" });
   }
   const state = body.state;
-  if (state !== "rendering" && state !== "done" && state !== "failed") {
+  // States: rendering (heartbeat), upload-ready (mint the corrected
+  // presigned PUT after hashing), preflight (run the upload preflight
+  // before GPU work), done (clip verified in R2, then the job
+  // completes), failed (the job fails).
+  if (
+    state !== "rendering" && state !== "upload-ready" &&
+    state !== "preflight" && state !== "done" && state !== "failed"
+  ) {
     return respond(400, { error: "invalid_state" });
   }
   const db = env.NOVA_DB;
@@ -5759,6 +6150,97 @@ async function handlePullResult(request, env, jobId) {
     return respond(200, { job_id: jobId, state: "rendering", lease_until: nowMs + PULL_LEASE_MS });
   }
 
+  if (state === "upload-ready") {
+    // Mint the corrected presigned PUT for a clip the poller has
+    // rendered and hashed (Correction A + fix (b)). The poller attests
+    // the clip's SHA-256 and byte length; the Worker mints a FRESH
+    // upload identity (random 32-hex upload_id) and a short-lived
+    // (15 min) PUT URL for jobs/<jobId>/<upload_id>/clip.mp4 with
+    // host + content-type + x-amz-meta-sha256 in SignedHeaders. A
+    // retry mints a NEW upload_id, so it can never overwrite a
+    // different clip's expected output, and `done` can never be
+    // satisfied by a stale object. The queue state is NOT changed (the
+    // job stays claimed/rendering); the lease is extended because the
+    // poller is alive and about to upload.
+    const clipSha =
+      typeof body.clip_sha256 === "string" ? body.clip_sha256 : "";
+    const clipBytes =
+      typeof body.clip_bytes === "number" ? body.clip_bytes : null;
+    if (!/^[0-9a-f]{64}$/i.test(clipSha)) {
+      return respond(400, { error: "invalid_clip_sha256" });
+    }
+    if (clipBytes === null || !Number.isInteger(clipBytes) || clipBytes <= 0 || clipBytes > PULL_MAX_CLIP_BYTES) {
+      return respond(400, { error: "invalid_clip_bytes" });
+    }
+    if (!r2Endpoint(env)) {
+      return respond(503, { error: "r2-unavailable" });
+    }
+    const uploadId = [...crypto.getRandomValues(new Uint8Array(16))]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const r2Key = "jobs/" + jobId + "/" + uploadId + "/clip.mp4";
+    const uploadUrl = await r2PresignedUrl(env, "PUT", r2Key, PULL_UPLOAD_READY_TTL_SEC, null, [
+      { name: "content-type", value: PULL_UPLOAD_CONTENT_TYPE },
+      { name: "x-amz-meta-sha256", value: clipSha.toLowerCase() }
+    ]);
+    if (!uploadUrl) {
+      return respond(503, { error: "r2-unavailable" });
+    }
+    await db
+      .prepare(
+        `UPDATE pull_queue
+           SET heartbeat_at = ?, lease_until = ?, updated_at = ?
+         WHERE job_id = ? AND state IN ('claimed', 'rendering')`
+      )
+      .bind(nowMs, nowMs + PULL_LEASE_MS, nowMs, jobId)
+      .run();
+    return respond(200, {
+      job_id: jobId,
+      state: "upload-ready",
+      upload_id: uploadId,
+      r2_key: r2Key,
+      upload_url: uploadUrl,
+      upload_expires_at: nowMs + PULL_UPLOAD_READY_TTL_SEC * 1000,
+      content_type: PULL_UPLOAD_CONTENT_TYPE,
+      clip_sha256: clipSha.toLowerCase(),
+      clip_bytes: clipBytes
+    });
+  }
+
+  if (state === "preflight") {
+    // Run the upload preflight (Correction D) before any GPU work.
+    // A 'fail' result does NOT fail the job: the poller stops
+    // heartbeating and lets the watchdog requeue (the preflight runs
+    // before any permit is consumed, so nothing is burned). The lease
+    // is extended because the poller is alive.
+    if (!r2Endpoint(env)) {
+      return respond(503, { error: "r2-unavailable" });
+    }
+    let result;
+    try {
+      result = await r2UploadPreflight(env);
+    } catch (e) {
+      console.error("[NOVA] pull result: preflight threw:", e && e.message);
+      return respond(502, { error: "preflight_failed" });
+    }
+    await db
+      .prepare(
+        `UPDATE pull_queue
+           SET heartbeat_at = ?, lease_until = ?, updated_at = ?
+         WHERE job_id = ? AND state IN ('claimed', 'rendering')`
+      )
+      .bind(nowMs, nowMs + PULL_LEASE_MS, nowMs, jobId)
+      .run();
+    return respond(200, {
+      job_id: jobId,
+      state: "preflight",
+      preflight: result.preflight,
+      checks: result.checks,
+      flags: result.flags,
+      ...(result.failedCheck ? { failed_check: result.failedCheck } : {})
+    });
+  }
+
   if (state === "failed") {
     const reason =
       typeof body.error === "string" && body.error.length > 0
@@ -5781,12 +6263,14 @@ async function handlePullResult(request, env, jobId) {
     return respond(200, { job_id: jobId, state: "failed" });
   }
 
-  // state === "done": verify the clip in R2 BEFORE marking anything.
-  // The poller attests the sha256 it uploaded; the Worker checks the
-  // object exists and the stored x-amz-meta-sha256 matches. A mismatch
-  // or a missing object is 409 clip-mismatch — the job stays claimed
-  // for the poller to fix or the watchdog to requeue.
-  const r2Key = "jobs/" + jobId + "/clip.mp4";
+  // state === "done": verify the clip in R2 BEFORE marking anything
+  // (Correction C — strict verification). The poller attests the
+  // sha256 + byte length it uploaded AND the upload-identity key it
+  // uploaded to; verifyClipObject checks the key, a fresh HEAD,
+  // length, stored meta hash and staleness. Any failure is 409
+  // clip-mismatch — the job stays claimed for the poller to fix or
+  // the watchdog to requeue. A PUT 200 alone never completes a job.
+  const r2Key = typeof body.r2_key === "string" ? body.r2_key : "";
   const clipSha =
     typeof body.clip_sha256 === "string" ? body.clip_sha256 : "";
   const clipBytes =
@@ -5794,24 +6278,31 @@ async function handlePullResult(request, env, jobId) {
   if (!/^[0-9a-f]{64}$/i.test(clipSha)) {
     return respond(400, { error: "invalid_clip_sha256" });
   }
-  if (clipBytes !== null && (!Number.isInteger(clipBytes) || clipBytes <= 0 || clipBytes > PULL_MAX_CLIP_BYTES)) {
+  if (clipBytes === null || !Number.isInteger(clipBytes) || clipBytes <= 0 || clipBytes > PULL_MAX_CLIP_BYTES) {
     return respond(400, { error: "invalid_clip_bytes" });
   }
-  let head;
+  const m = r2Key.match(PULL_CLIP_KEY_RE);
+  if (!m || m[1] !== jobId) {
+    return respond(400, { error: "invalid_r2_key" });
+  }
+  let verdict;
   try {
-    head = await r2HeadObject(env, r2Key);
+    verdict = await verifyClipObject(env, {
+      key: r2Key,
+      jobId,
+      sha256: clipSha,
+      bytes: clipBytes
+    });
   } catch (e) {
-    console.error("[NOVA] pull result: R2 HEAD failed:", e && e.message);
+    console.error("[NOVA] pull result: clip verification threw:", e && e.message);
     return respond(502, { error: "clip_verification_failed" });
   }
-  if (!head.exists) {
-    return respond(409, { error: "clip-mismatch", detail: "clip not found in R2" });
-  }
-  if (head.sha256 === null || head.sha256.toLowerCase() !== clipSha.toLowerCase()) {
-    return respond(409, { error: "clip-mismatch", detail: "sha256 mismatch" });
-  }
-  if (clipBytes !== null && head.contentLength !== null && head.contentLength !== clipBytes) {
-    return respond(409, { error: "clip-mismatch", detail: "byte length mismatch" });
+  if (!verdict.ok) {
+    if (verdict.reason === "verification failed") {
+      console.error("[NOVA] pull result: R2 HEAD failed:", verdict.error);
+      return respond(502, { error: "clip_verification_failed" });
+    }
+    return respond(409, { error: "clip-mismatch", detail: verdict.reason });
   }
   const expiresAt = nowMs + 24 * 60 * 60 * 1000;
   const sceneRows = await db
@@ -5965,9 +6456,11 @@ async function handleLicenceRecord(request, env) {
 // Auth is the same two-secret internal auth as POST /internal/d1-apply
 // (the API-side operator secret), NOT the poller secret and NOT the
 // owner token. The VM holds no R2 credentials, so the runner asks the
-// Worker to delete. The key is restricted to the pull-model clip shape
-// jobs/<job_id>/clip.mp4 — this endpoint can never delete an arbitrary
-// bucket object. Deleting an absent object is a success (already gone).
+// Worker to delete. The key is restricted to the pull-model clip
+// shapes — jobs/<job_id>/clip.mp4 (legacy fixed key) or
+// jobs/<job_id>/<32-hex upload_id>/clip.mp4 (correction-4 upload
+// identity) — this endpoint can never delete an arbitrary bucket
+// object. Deleting an absent object is a success (already gone).
 async function handleR2Delete(request, env) {
   const respond = (status, data) =>
     new Response(JSON.stringify(data), {
@@ -6000,7 +6493,7 @@ async function handleR2Delete(request, env) {
     return respond(400, { error: "invalid_body" });
   }
   const key = typeof body.key === "string" ? body.key : "";
-  const m = key.match(/^jobs\/([^/]+)\/clip\.mp4$/);
+  const m = key.match(/^jobs\/([^/]+)\/(?:([0-9a-f]{32})\/)?clip\.mp4$/);
   if (!m || !validJobId(m[1])) {
     return respond(400, { error: "invalid_key" });
   }
@@ -6026,10 +6519,21 @@ async function handleR2Delete(request, env) {
 // /internal/r2-delete). Narrow scope: keys are restricted to
 // commissioning/r2-check-<32 hex>.txt, minted by the Worker itself on
 // "presign" — the caller can never mint a PUT for an arbitrary key.
+// COMMISSIONING-ONLY, temporarily retained (Claude verdict 30 Nov 2026
+// §4: harden and temporarily retain): remove this route once
+// correction 4 is proven end-to-end; do NOT expand it.
 // Actions:
-//   presign -> { presigned: true, key, uploadUrl } (the URL is returned
-//     to the authorised caller only; never logged)
-//   verify  -> { exists, length, sha256, sha256Match } via signed HEAD
+//   presign -> { presigned: true, key, uploadUrl, signedHeaders,
+//     contentType?, sha256? } (the URL is returned to the authorised
+//     caller only; never logged). The caller may pass sha256 +
+//     content_type to have them SIGNED (the corrected upload contract:
+//     host + content-type + x-amz-meta-sha256); without them the URL is
+//     host-only-signed, exactly as before. The response names the
+//     signed headers so the caller sends exactly those — and only
+//     those — headers on the PUT.
+//   verify  -> { exists, length, sha256, sha256Match } via signed HEAD;
+//     with content: true, also downloads the (small) object and hashes
+//     it -> { contentSha256Match } (independent content proof).
 //   delete  -> { deleted, absent } via presigned DELETE
 // The presigned PUT is minted with the same production signing code,
 // configuration and bucket as the poller upload path. The Worker never
@@ -6075,15 +6579,51 @@ async function handleR2Check(request, env) {
   }
   const CHECK_KEY_RE = /^commissioning\/r2-check-[0-9a-f]{32}\.txt$/;
   if (action === "presign") {
+    // Optional corrected-contract mint: when the caller supplies the
+    // payload's sha256 + content_type, they are SIGNED (host +
+    // content-type + x-amz-meta-sha256) so the PUT exercises the exact
+    // production upload contract. Without them the URL stays
+    // host-only-signed (the original gate behaviour). Either way the
+    // response names the signed headers — the caller must send exactly
+    // those headers, and R2 rejects any other x-amz-* header.
+    const wantSha = typeof body.sha256 === "string" ? body.sha256 : "";
+    const wantType = typeof body.content_type === "string" ? body.content_type : "";
+    const wantSigned = wantSha !== "" || wantType !== "";
+    if (wantSigned) {
+      if (!/^[0-9a-f]{64}$/i.test(wantSha)) {
+        return respond(400, { error: "invalid_expected" });
+      }
+      if (wantType !== "text/plain" && wantType !== PULL_UPLOAD_CONTENT_TYPE) {
+        return respond(400, { error: "invalid_content_type" });
+      }
+    }
     const rand = [...crypto.getRandomValues(new Uint8Array(16))]
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
     const key = "commissioning/r2-check-" + rand + ".txt";
-    const uploadUrl = await r2PresignedUrl(env, "PUT", key, 300);
+    const uploadUrl = await r2PresignedUrl(
+      env, "PUT", key, 300, null,
+      wantSigned
+        ? [
+            { name: "content-type", value: wantType },
+            { name: "x-amz-meta-sha256", value: wantSha.toLowerCase() }
+          ]
+        : null
+    );
     if (!uploadUrl) {
       return respond(503, { error: "r2-unavailable" });
     }
-    return respond(200, { presigned: true, key, uploadUrl });
+    return respond(200, {
+      presigned: true,
+      key,
+      uploadUrl,
+      signedHeaders: wantSigned
+        ? ["host", "content-type", "x-amz-meta-sha256"]
+        : ["host"],
+      ...(wantSigned
+        ? { contentType: wantType, sha256: wantSha.toLowerCase() }
+        : {})
+    });
   }
   const key = typeof body.key === "string" ? body.key : "";
   if (!CHECK_KEY_RE.test(key)) {
@@ -6095,6 +6635,11 @@ async function handleR2Check(request, env) {
     if (!/^[0-9a-f]{64}$/i.test(wantSha) || wantLen < 0) {
       return respond(400, { error: "invalid_expected" });
     }
+    // content: true asks for independent content proof (Correction C):
+    // the object bytes are downloaded and hashed against the expected
+    // digest, instead of trusting the stored meta alone. Only for
+    // small commissioning objects (r2GetObjectSha256 caps at 1 MB).
+    const wantContent = body.content === true;
     let head;
     try {
       head = await r2HeadObject(env, key);
@@ -6105,7 +6650,7 @@ async function handleR2Check(request, env) {
     if (!head.exists) {
       return respond(200, { exists: false, key });
     }
-    return respond(200, {
+    const out = {
       exists: true,
       key,
       length: head.contentLength,
@@ -6114,6 +6659,26 @@ async function handleR2Check(request, env) {
         head.sha256 !== null &&
         head.sha256.toLowerCase() === wantSha.toLowerCase() &&
         head.contentLength === wantLen
+    };
+    if (!wantContent) {
+      return respond(200, out);
+    }
+    let content;
+    try {
+      content = await r2GetObjectSha256(env, key);
+    } catch (err) {
+      console.error("[NOVA] r2-check verify: R2 GET failed:", err && err.message);
+      return respond(502, { error: "r2-verify-failed" });
+    }
+    if (content.error) {
+      return respond(200, { ...out, contentSha256Match: false, contentError: content.error });
+    }
+    return respond(200, {
+      ...out,
+      contentSha256Match:
+        content.exists &&
+        content.sha256 === wantSha.toLowerCase() &&
+        content.bytes === wantLen
     });
   }
   let out;

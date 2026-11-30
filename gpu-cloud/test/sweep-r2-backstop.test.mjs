@@ -24,6 +24,8 @@ const JOB_A = 'nova-job-11111111-2222-4333-8444-555555555555';
 const JOB_B = 'nova-job-66666666-7777-4888-9999-000000000000';
 const KEY_A = `jobs/${JOB_A}/clip.mp4`;
 const KEY_B = `jobs/${JOB_B}/clip.mp4`;
+// Correction-4 upload-identity key: jobs/<job_id>/<32-hex upload_id>/clip.mp4.
+const KEY_A_NEW = `jobs/${JOB_A}/${'a'.repeat(32)}/clip.mp4`;
 
 function tempState(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-sweep-r2-'));
@@ -80,6 +82,22 @@ test('R2 backstop: deletes the expired clip and marks its scenes expired; non-R2
   assert.equal(r.markExpiredIssued, 1);
   assert.equal(applyCalls.length, 1);
   assert.deepEqual(applyCalls[0], [{ type: 'mark-expired', jobId: JOB_A, sceneIndexes: [0, 1] }]);
+  assert.deepEqual(r.errors, []);
+});
+
+test('R2 backstop: recognises the correction-4 upload-identity key shape', async (t) => {
+  const expiredRows = [
+    { job_id: JOB_A, scene_index: 0, output_ref: KEY_A_NEW, expires_at: 1000 },
+    // A key with a malformed upload segment is not an R2 clip key.
+    { job_id: JOB_B, scene_index: 0, output_ref: `jobs/${JOB_B}/not-hex/clip.mp4`, expires_at: 900 },
+  ];
+  const { runner, r2Deletes, applyCalls } = makeRunner(t, { expiredRows });
+  const r = report();
+  await runner._runR2Backstop(Date.now(), r);
+  assert.equal(r.r2ObjectsDeleted, 1, 'exactly one R2 object deleted');
+  assert.deepEqual(r2Deletes, [KEY_A_NEW], 'the Worker delete was called with the upload-identity key');
+  assert.equal(r.markExpiredIssued, 1);
+  assert.deepEqual(applyCalls[0], [{ type: 'mark-expired', jobId: JOB_A, sceneIndexes: [0] }]);
   assert.deepEqual(r.errors, []);
 });
 

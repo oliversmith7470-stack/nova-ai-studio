@@ -72,10 +72,12 @@ function dayKey(nowMs) {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
-// Pull-model clip key jobs/<job_id>/clip.mp4 -> the job id (or null).
+// Pull-model clip key jobs/<job_id>/clip.mp4 (legacy fixed key) or
+// jobs/<job_id>/<32-hex upload_id>/clip.mp4 (correction-4 upload
+// identity) -> the job id (or null).
 function r2JobIdFromKey(key) {
   if (typeof key !== 'string') return null;
-  const m = key.match(/^jobs\/([^/]+)\/clip\.mp4$/);
+  const m = key.match(/^jobs\/([^/]+)\/(?:[0-9a-f]{32}\/)?clip\.mp4$/);
   return m ? m[1] : null;
 }
 
@@ -249,7 +251,8 @@ export class SweepRunner {
   // (1-day expiry). This is the backstop for an object whose expiry the
   // lifecycle rule missed: the sweep lists expired scenes via the
   // existing list-expired-scenes op, and for each pull-model clip key
-  // (output_ref = jobs/<job_id>/clip.mp4) asks the Worker to delete the
+  // (output_ref = jobs/<job_id>/clip.mp4, or the correction-4 shape
+  // jobs/<job_id>/<32-hex upload_id>/clip.mp4) asks the Worker to delete the
   // R2 object (the VM holds no R2 credentials). One deleted object is
   // one O-23 cleanup operation, subject to the same daily ceiling and
   // the same deletion-intent crash-resume as local objects. The D1
@@ -260,7 +263,7 @@ export class SweepRunner {
 
   _isR2ClipKey(ref) {
     return typeof ref === 'string'
-      && /^jobs\/nova-job-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/clip\.mp4$/i.test(ref);
+      && /^jobs\/nova-job-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(?:[0-9a-f]{32}\/)?clip\.mp4$/i.test(ref);
   }
 
   // Delete one R2 object via the Worker (idempotent: an absent object

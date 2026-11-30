@@ -11,8 +11,9 @@
 //   - T-P1 enqueue: 200 queued + pull_queue row (see also
 //     worker-owner-gate.test.mjs for the gate-level enqueue tests).
 //   - T-P2 claim: the poller claims the oldest queued job and gets the
-//     job payload, a 15-minute lease, a 5-minute heartbeat interval,
-//     and a presigned PUT URL for jobs/<job_id>/clip.mp4.
+//     job payload, a 15-minute lease, and a 5-minute heartbeat
+//     interval — and NO upload URL (correction-4: the presigned PUT is
+//     minted after hashing, via POST result { state: 'upload-ready' }).
 //   - T-P3 claim atomicity: a second claim while the job is claimed
 //     finds nothing (204); a claim is a single atomic UPDATE.
 //   - T-P4 heartbeat: POST result { state: 'rendering' } extends the
@@ -229,6 +230,56 @@ async function jobRow(db, jobId) {
   return row ? JSON.parse(row.data) : null;
 }
 
+// Recompute the SigV4 signature for a presigned PUT URL the Worker
+// minted, and assert it matches — proves the signed headers (fix (b))
+// are exactly the ones in the canonical request. `signed` lists the
+// header names the URL claims to sign; contentType/sha256 are the
+// values that must have been signed for those headers.
+function assertPresignedPutSignature(urlString, { method, contentType, sha256 }) {
+  const u = new URL(urlString);
+  const signedHeaders = (u.searchParams.get('X-Amz-SignedHeaders') || '').split(';');
+  const credential = u.searchParams.get('X-Amz-Credential');
+  const amzdate = u.searchParams.get('X-Amz-Date');
+  const datestamp = amzdate.slice(0, 8);
+  const scope = `${datestamp}/auto/s3/aws4_request`;
+  assert.equal(credential, `${TEST_R2_ACCESS_KEY_ID}/${scope}`);
+  assert.match(u.searchParams.get('X-Amz-Signature'), /^[0-9a-f]{64}$/);
+  assert.ok(!urlString.includes(TEST_R2_SECRET_ACCESS_KEY), 'URL must not leak the secret');
+  const canonicalQuery = u.search.slice(1).split('&').filter((p) => !p.startsWith('X-Amz-Signature=')).join('&');
+  const headers = [['host', `${TEST_R2_ACCOUNT_ID}.r2.cloudflarestorage.com`]];
+  if (signedHeaders.includes('content-type')) headers.push(['content-type', contentType]);
+  if (signedHeaders.includes('x-amz-meta-sha256')) headers.push(['x-amz-meta-sha256', sha256]);
+  headers.sort((a, b) => a[0].localeCompare(b[0]));
+  const canonicalHeaders = headers.map(([n, v]) => `${n}:${v}\n`).join('');
+  const canonicalRequest = [method, u.pathname, canonicalQuery, canonicalHeaders, signedHeaders.join(';'), 'UNSIGNED-PAYLOAD'].join('\n');
+  const stringToSign = ['AWS4-HMAC-SHA256', amzdate, scope, createHash('sha256').update(canonicalRequest).digest('hex')].join('\n');
+  const hmac = (k, m) => createHmac('sha256', k).update(m).digest();
+  const kSigning = hmac(hmac(hmac(hmac(Buffer.from('AWS4' + TEST_R2_SECRET_ACCESS_KEY), datestamp), 'auto'), 's3'), 'aws4_request');
+  const expected = createHmac('sha256', kSigning).update(stringToSign).digest('hex');
+  assert.equal(u.searchParams.get('X-Amz-Signature'), expected, 'presigned signature must recompute under the signed headers');
+  return signedHeaders;
+}
+
+// Boot a Miniflare, enqueue one job and claim it. Returns { ctx, jobId }.
+async function claimJob(t) {
+  const ctx = await bootPullModel();
+  t.after(ctx.cleanup);
+  const jobId = `nova-job-${randomUUID()}`;
+  await enqueue(ctx, jobId);
+  const claim = await claimNext(ctx);
+  assert.equal(claim.status, 200, `claim: HTTP ${claim.status} ${claim.text.slice(0, 300)}`);
+  return { ctx, jobId };
+}
+
+// POST a poller-signed result body for a job.
+async function postJobResult(ctx, jobId, body) {
+  const raw = JSON.stringify(body);
+  return callWorker(ctx.mf, 'POST', `/internal/jobs/${jobId}/result`, {
+    rawBody: raw,
+    headers: pollerHeaders('POST', `/internal/jobs/${jobId}/result`, raw),
+  });
+}
+
 // Claim helper for the tests: the Worker enforces a 5-second minimum
 // poll interval per poller id, and these tests poll with hold=0 (an
 // immediate return), so consecutive polls would 429. Reset the
@@ -247,7 +298,7 @@ describe('pull model: enqueue → claim → heartbeat → failed (T-P1…T-P6)',
   before(async () => { ctx = await bootPullModel({}); });
   after(async () => { if (ctx) await ctx.cleanup(); });
 
-  test('T-P2 claim: oldest queued job, 15-minute lease, presigned PUT URL', async () => {
+  test('T-P2 claim: oldest queued job, 15-minute lease, no upload URL at claim', async () => {
     const jobId = `nova-job-${randomUUID()}`;
     await enqueue(ctx, jobId);
     const res = await claimNext(ctx);
@@ -262,15 +313,14 @@ describe('pull model: enqueue → claim → heartbeat → failed (T-P1…T-P6)',
     assert.equal(res.json.heartbeat_interval_ms, 5 * 60 * 1000);
     assert.ok(res.json.lease_until > Date.now());
     assert.ok(res.json.lease_until <= Date.now() + 15 * 60 * 1000 + 5000);
-    // The presigned PUT URL: path-style R2 endpoint, the job's clip
-    // key, a 12-hour expiry, and a SigV4 signature. No R2 credential
-    // is ever returned — only the signed URL.
-    assert.ok(res.json.upload_url.startsWith(`https://${TEST_R2_ACCOUNT_ID}.r2.cloudflarestorage.com/nova-clips/jobs/${jobId}/clip.mp4?`));
-    assert.match(res.json.upload_url, /X-Amz-Algorithm=AWS4-HMAC-SHA256/);
-    assert.match(res.json.upload_url, /X-Amz-Expires=43200/);
-    assert.match(res.json.upload_url, /X-Amz-Signature=[0-9a-f]{64}/);
-    assert.ok(!res.json.upload_url.includes(TEST_R2_SECRET_ACCESS_KEY));
-    assert.ok(res.json.upload_expires_at > Date.now());
+    // Correction-4 strengthened recovery: the claim carries NO upload
+    // URL. The presigned PUT is minted AFTER the clip is rendered and
+    // hashed (POST result { state: 'upload-ready' }) — the corrected
+    // contract signs the clip's x-amz-meta-sha256, which is unknowable
+    // at claim time, and a 12-hour host-only-signed URL would be dead
+    // surface inviting exactly the signature mismatch this fixes.
+    assert.equal(res.json.upload_url, undefined);
+    assert.equal(res.json.upload_expires_at, undefined);
     // The queue row is claimed by poller-1, attempt 1.
     const q = await queueRow(ctx.db, jobId);
     assert.equal(q.state, 'claimed');
@@ -342,7 +392,12 @@ describe('pull model: enqueue → claim → heartbeat → failed (T-P1…T-P6)',
     // The dummy R2 account does not exist, so the signed HEAD cannot
     // succeed: the Worker must fail closed (502), NOT mark the job
     // done on an unverified clip.
-    const body = JSON.stringify({ state: 'done', clip_sha256: 'c'.repeat(64), clip_bytes: 123456 });
+    const body = JSON.stringify({
+      state: 'done',
+      clip_sha256: 'c'.repeat(64),
+      clip_bytes: 123456,
+      r2_key: `jobs/${jobId}/${'d'.repeat(32)}/clip.mp4`,
+    });
     const res = await callWorker(ctx.mf, 'POST', `/internal/jobs/${jobId}/result`, {
       rawBody: body,
       headers: pollerHeaders('POST', `/internal/jobs/${jobId}/result`, body),
@@ -379,6 +434,149 @@ describe('pull model: enqueue → claim → heartbeat → failed (T-P1…T-P6)',
     });
     assert.equal(res.status, 404);
     assert.equal(res.json.error, 'unknown_job');
+  });
+});
+
+describe('upload-ready mint (correction-4 fix (b))', () => {
+  test('mint returns a short-lived PUT URL with the clip hash signed', async (t) => {
+    const { ctx, jobId } = await claimJob(t);
+    const sha = 'e'.repeat(64);
+    const res = await postJobResult(ctx, jobId, { state: 'upload-ready', clip_sha256: sha, clip_bytes: 12345 });
+    assert.equal(res.status, 200, `upload-ready: HTTP ${res.status} ${res.text.slice(0, 300)}`);
+    assert.equal(res.json.state, 'upload-ready');
+    assert.match(res.json.upload_id, /^[0-9a-f]{32}$/);
+    assert.equal(res.json.r2_key, `jobs/${jobId}/${res.json.upload_id}/clip.mp4`);
+    assert.equal(res.json.content_type, 'video/mp4');
+    assert.equal(res.json.clip_sha256, sha);
+    assert.equal(res.json.clip_bytes, 12345);
+    assert.ok(res.json.upload_expires_at > Date.now());
+    assert.ok(res.json.upload_expires_at <= Date.now() + 15 * 60 * 1000 + 5000);
+    // The URL: path-style R2 endpoint, the upload-identity key, a
+    // 15-minute expiry, and a signature that RECOMPUTES under the
+    // signed headers host + content-type + x-amz-meta-sha256 — the
+    // proof that fix (b) holds: the meta header is in SignedHeaders.
+    assert.ok(res.json.upload_url.startsWith(`https://${TEST_R2_ACCOUNT_ID}.r2.cloudflarestorage.com/nova-clips/jobs/${jobId}/${res.json.upload_id}/clip.mp4?`));
+    assert.match(res.json.upload_url, /X-Amz-Expires=900/);
+    const signed = assertPresignedPutSignature(res.json.upload_url, { method: 'PUT', contentType: 'video/mp4', sha256: sha });
+    assert.deepEqual(signed, ['content-type', 'host', 'x-amz-meta-sha256']);
+    // The queue state is unchanged (still claimed) and the lease moved.
+    const q = await queueRow(ctx.db, jobId);
+    assert.equal(q.state, 'claimed');
+    assert.ok(q.lease_until > Date.now());
+  });
+
+  test('two mints for one job give different upload identities', async (t) => {
+    const { ctx, jobId } = await claimJob(t);
+    const sha = 'e'.repeat(64);
+    const a = await postJobResult(ctx, jobId, { state: 'upload-ready', clip_sha256: sha, clip_bytes: 100 });
+    const b = await postJobResult(ctx, jobId, { state: 'upload-ready', clip_sha256: sha, clip_bytes: 100 });
+    assert.equal(a.status, 200);
+    assert.equal(b.status, 200);
+    assert.notEqual(a.json.upload_id, b.json.upload_id);
+    assert.notEqual(a.json.r2_key, b.json.r2_key);
+  });
+
+  test('mint rejects an invalid sha / bytes / job / auth', async (t) => {
+    const { ctx, jobId } = await claimJob(t);
+    const badSha = await postJobResult(ctx, jobId, { state: 'upload-ready', clip_sha256: 'not-a-sha', clip_bytes: 100 });
+    assert.equal(badSha.status, 400);
+    assert.equal(badSha.json.error, 'invalid_clip_sha256');
+    const badBytes = await postJobResult(ctx, jobId, { state: 'upload-ready', clip_sha256: 'e'.repeat(64), clip_bytes: 0 });
+    assert.equal(badBytes.status, 400);
+    assert.equal(badBytes.json.error, 'invalid_clip_bytes');
+    const unknown = await postJobResult(ctx, `nova-job-${randomUUID()}`, { state: 'upload-ready', clip_sha256: 'e'.repeat(64), clip_bytes: 100 });
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.json.error, 'unknown_job');
+    // Wrong poller id is 401 (same auth as the other result states).
+    const raw = JSON.stringify({ state: 'upload-ready', clip_sha256: 'e'.repeat(64), clip_bytes: 100 });
+    const wrongId = signRequest({
+      method: 'POST', path: `/internal/jobs/${jobId}/result`, bodyText: raw,
+      transportSecret: TEST_POLLER_SECRET, signingSecret: TEST_POLLER_SIGNING_SECRET,
+      extraHeaders: { 'X-NOVA-POLLER-KEY-ID': 'poller-v1', 'X-NOVA-POLLER-ID': 'poller-2' },
+    });
+    const unauth = await callWorker(ctx.mf, 'POST', `/internal/jobs/${jobId}/result`, { rawBody: raw, headers: wrongId });
+    assert.equal(unauth.status, 401);
+    assert.equal((await queueRow(ctx.db, jobId)).state, 'claimed');
+  });
+});
+
+describe('done verification (Correction C)', () => {
+  test('done without an r2_key is 400 invalid_r2_key', async (t) => {
+    const { ctx, jobId } = await claimJob(t);
+    const res = await postJobResult(ctx, jobId, { state: 'done', clip_sha256: 'c'.repeat(64), clip_bytes: 123 });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error, 'invalid_r2_key');
+    assert.equal((await queueRow(ctx.db, jobId)).state, 'claimed');
+  });
+
+  test('done with a key for another job is 400 invalid_r2_key', async (t) => {
+    const { ctx, jobId } = await claimJob(t);
+    const otherId = `nova-job-${randomUUID()}`;
+    const res = await postJobResult(ctx, jobId, {
+      state: 'done',
+      clip_sha256: 'c'.repeat(64),
+      clip_bytes: 123,
+      r2_key: `jobs/${otherId}/${'d'.repeat(32)}/clip.mp4`,
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error, 'invalid_r2_key');
+    assert.equal((await queueRow(ctx.db, jobId)).state, 'claimed');
+  });
+
+  test('done with the retired fixed key is 400 invalid_r2_key', async (t) => {
+    const { ctx, jobId } = await claimJob(t);
+    const res = await postJobResult(ctx, jobId, {
+      state: 'done',
+      clip_sha256: 'c'.repeat(64),
+      clip_bytes: 123,
+      r2_key: `jobs/${jobId}/clip.mp4`,
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error, 'invalid_r2_key');
+    assert.equal((await queueRow(ctx.db, jobId)).state, 'claimed');
+  });
+});
+
+describe('upload preflight (Correction D)', () => {
+  test('preflight without auth is 401; wrong poller secret is 401', async (t) => {
+    const { ctx, jobId } = await claimJob(t);
+    const raw = JSON.stringify({ state: 'preflight' });
+    const noAuth = await callWorker(ctx.mf, 'POST', `/internal/jobs/${jobId}/result`, { rawBody: raw });
+    assert.equal(noAuth.status, 401);
+    const wrongSecret = signRequest({
+      method: 'POST', path: `/internal/jobs/${jobId}/result`, bodyText: raw,
+      transportSecret: 'wrong-poller-secret', signingSecret: TEST_POLLER_SIGNING_SECRET,
+      extraHeaders: { 'X-NOVA-POLLER-KEY-ID': 'poller-v1', 'X-NOVA-POLLER-ID': 'poller-1' },
+    });
+    const unauth = await callWorker(ctx.mf, 'POST', `/internal/jobs/${jobId}/result`, { rawBody: raw, headers: wrongSecret });
+    assert.equal(unauth.status, 401);
+    assert.equal((await queueRow(ctx.db, jobId)).state, 'claimed');
+  });
+
+  test('preflight with dummy R2 credentials fails closed with per-check results', async (t) => {
+    const { ctx, jobId } = await claimJob(t);
+    const res = await postJobResult(ctx, jobId, { state: 'preflight' });
+    assert.equal(res.status, 200, `preflight: HTTP ${res.status} ${res.text.slice(0, 300)}`);
+    assert.equal(res.json.state, 'preflight');
+    assert.equal(res.json.preflight, 'fail');
+    assert.equal(res.json.checks.credentials, true);
+    assert.equal(res.json.checks.bucket, false);
+    assert.equal(res.json.failed_check, 'bucket');
+    assert.equal(res.json.flags.personal, true);
+    assert.equal(res.json.flags.public, false);
+    assert.equal((await queueRow(ctx.db, jobId)).state, 'claimed', 'a failed preflight never fails the job');
+  });
+
+  test('preflight on an unknown job is 404; on a terminal job is 409', async (t) => {
+    const { ctx, jobId } = await claimJob(t);
+    const unknown = await postJobResult(ctx, `nova-job-${randomUUID()}`, { state: 'preflight' });
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.json.error, 'unknown_job');
+    const failed = await postJobResult(ctx, jobId, { state: 'failed', error: 'test-fail' });
+    assert.equal(failed.status, 200);
+    const terminal = await postJobResult(ctx, jobId, { state: 'preflight' });
+    assert.equal(terminal.status, 409);
+    assert.equal(terminal.json.error, 'already_terminal');
   });
 });
 
@@ -853,6 +1051,21 @@ describe('M2 R2 delete (storage-runner backstop)', () => {
     assert.equal(res.status, 502, `expected 502, got ${res.status} ${res.text.slice(0, 200)}`);
     assert.equal(res.json.error, 'r2-delete-failed');
   });
+
+  test('r2-delete accepts the correction-4 upload-identity key shape', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    const key = `jobs/${JOB}/${'c'.repeat(32)}/clip.mp4`;
+    const bodyText = JSON.stringify({ key });
+    const res = await callWorker(ctx.mf, 'POST', '/internal/r2-delete', {
+      rawBody: bodyText,
+      headers: internalHeaders('POST', '/internal/r2-delete', bodyText),
+    });
+    // Validation passes, so the dummy R2 is reached and fails closed —
+    // NOT a 400 invalid_key.
+    assert.equal(res.status, 502, `expected 502, got ${res.status} ${res.text.slice(0, 200)}`);
+    assert.equal(res.json.error, 'r2-delete-failed');
+  });
 });
 
 // -- R2 pre-GPU proof diagnostic (Claude verdict 30 Nov 2026, §D) --------
@@ -920,6 +1133,11 @@ describe('R2 check diagnostic (pre-GPU proof)', () => {
     assert.ok(res.json.uploadUrl.includes('X-Amz-Signature='));
     assert.ok(!res.json.uploadUrl.includes(TEST_R2_SECRET_ACCESS_KEY), 'URL must not leak the secret');
     assert.ok(!res.text.includes(TEST_R2_SECRET_ACCESS_KEY), 'response must not leak the secret');
+    // Without sha256/content_type the URL stays host-only-signed (the
+    // original gate behaviour) — and the response says so.
+    assert.deepEqual(res.json.signedHeaders, ['host']);
+    const signed = assertPresignedPutSignature(res.json.uploadUrl, { method: 'PUT', contentType: null, sha256: null });
+    assert.deepEqual(signed, ['host']);
     // A second presign mints a different key.
     const bodyText2 = JSON.stringify({ action: 'presign' });
     const res2 = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
@@ -928,6 +1146,57 @@ describe('R2 check diagnostic (pre-GPU proof)', () => {
     });
     assert.equal(res2.status, 200);
     assert.notEqual(res2.json.key, res.json.key);
+  });
+
+  test('r2-check presign with sha256+content_type signs the corrected contract', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    const sha = 'f'.repeat(64);
+    const bodyText = JSON.stringify({ action: 'presign', sha256: sha, content_type: 'text/plain' });
+    const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+      rawBody: bodyText,
+      headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+    });
+    assert.equal(res.status, 200, `expected 200, got ${res.status} ${res.text.slice(0, 200)}`);
+    assert.equal(res.json.presigned, true);
+    assert.match(res.json.key, CHECK_KEY_RE);
+    assert.deepEqual(res.json.signedHeaders, ['host', 'content-type', 'x-amz-meta-sha256']);
+    assert.equal(res.json.contentType, 'text/plain');
+    assert.equal(res.json.sha256, sha);
+    // The signature recomputes under the signed headers — the
+    // diagnostic now exercises the exact production upload contract.
+    const signed = assertPresignedPutSignature(res.json.uploadUrl, { method: 'PUT', contentType: 'text/plain', sha256: sha });
+    assert.deepEqual(signed, ['content-type', 'host', 'x-amz-meta-sha256']);
+  });
+
+  test('r2-check presign rejects a bad sha256 / content_type', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    for (const bad of [
+      { action: 'presign', sha256: 'not-hex', content_type: 'text/plain' },
+      { action: 'presign', sha256: 'f'.repeat(64), content_type: 'application/pdf' },
+      { action: 'presign', sha256: 'f'.repeat(64) },
+      { action: 'presign', content_type: 'text/plain' },
+    ]) {
+      const bodyText = JSON.stringify(bad);
+      const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+        rawBody: bodyText,
+        headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+      });
+      assert.equal(res.status, 400, `expected 400, got ${res.status} ${res.text.slice(0, 120)}`);
+    }
+  });
+
+  test('r2-check verify with content:true and unreachable R2 fails closed 502 (dummy credentials)', async (t) => {
+    const ctx = await bootPullModel();
+    t.after(ctx.cleanup);
+    const bodyText = JSON.stringify({ action: 'verify', key: KEY, sha256: 'b'.repeat(64), length: 1, content: true });
+    const res = await callWorker(ctx.mf, 'POST', '/internal/r2-check', {
+      rawBody: bodyText,
+      headers: internalHeaders('POST', '/internal/r2-check', bodyText),
+    });
+    assert.equal(res.status, 502, `expected 502, got ${res.status} ${res.text.slice(0, 200)}`);
+    assert.equal(res.json.error, 'r2-verify-failed');
   });
 
   test('r2-check verify/delete refuse keys outside the commissioning shape', async (t) => {
