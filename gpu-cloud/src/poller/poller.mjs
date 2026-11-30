@@ -101,13 +101,17 @@ export const PERMIT_WAIT_MARGIN_MS = 60_000; // stop heartbeating this far befor
 // contract. The poller hashes the clip FIRST, asks the Worker for a
 // presigned PUT minted for THAT hash (POST result { state:
 // 'upload-ready' }), then PUTs with exactly the signed headers
-// (Content-Type: video/mp4, x-amz-meta-sha256: <clip sha256>). R2
-// rejects any x-amz-* header not in SignedHeaders, so the poller must
-// never improvise headers after the URL is minted. A job is done only
-// after the Worker verifies the stored object.
+// (Content-Type: video/mp4, x-amz-meta-sha256: <clip sha256>) plus
+// Content-Length: <bytes>. Content-Length is NOT in SignedHeaders,
+// so it cannot break the signature — but R2 requires it on PUT
+// (30 Nov 2026: a stream body without it is sent chunked and R2
+// answers 411 MissingContentLength). R2 rejects any x-amz-* header
+// not in SignedHeaders, so the poller must never improvise headers
+// after the URL is minted. A job is done only after the Worker
+// verifies the stored object.
 export const PULL_UPLOAD_CONTENT_TYPE = 'video/mp4'; // the one fixed Content-Type the contract signs
 export const UPLOAD_MAX_PUT_ATTEMPTS = 3; // total PUT attempts per upload identity (first try + 2 bounded retries)
-export const UPLOAD_MAX_MINTS = 2; // total upload-ready mints per job (first mint + 1 re-mint on an expired URL)
+export const UPLOAD_MAX_MINTS = 2; // total upload-ready mints per uploadClipWithRetry call (first mint + 1 re-mint on an expired URL); the preflight proof mints once separately and is not counted here
 export const UPLOAD_RETRY_DELAYS_MS = [1000, 2000]; // backoff between PUT retries (via sleepImpl, so tests run instantly)
 export const DONE_VERIFY_MAX_ATTEMPTS = 3; // done POST attempts when the object is missing at verification
 export const DONE_VERIFY_RETRY_DELAY_MS = 2000; // backoff between done re-verifications
@@ -800,8 +804,9 @@ export class Poller {
 
   // Run the upload preflight (Correction D) for a claimed job.
   // Returns { ok: true, checks } when the Worker reports preflight
-  // 'pass', or { ok: false, reason, checks? } otherwise. Never throws
-  // for a failed preflight — only a transport error is reported as a
+  // 'pass' AND the poller-side streaming-PUT proof passes, or
+  // { ok: false, reason, checks? } otherwise. Never throws for a
+  // failed preflight — only a transport error is reported as a
   // failure. Either way the job is left claimed (the preflight is a
   // fail-fast gate, and a failed gate must never fail the job).
   async runUploadPreflight(jobId) {
@@ -811,14 +816,63 @@ export class Poller {
     } catch (err) {
       return { ok: false, reason: `preflight-call-failed: ${err?.message ?? err}` };
     }
-    if (res.preflight === 'pass') {
-      return { ok: true, checks: res.checks ?? null };
+    if (res.preflight !== 'pass') {
+      return {
+        ok: false,
+        reason: `preflight-failed: ${res.failed_check ?? 'unknown'}`,
+        checks: res.checks ?? null
+      };
     }
-    return {
-      ok: false,
-      reason: `preflight-failed: ${res.failed_check ?? 'unknown'}`,
-      checks: res.checks ?? null
-    };
+    // Poller-side streaming-PUT proof (Correction D extension,
+    // 30 Nov 2026): the Worker-side preflight PUTs a string body, so
+    // its fetch sets Content-Length automatically — a poller-side
+    // streaming defect (a chunked stream body with no Content-Length)
+    // passes it silently, which is exactly the 30 Nov 2026 411
+    // failure. Prove the poller's own uploadClip path with a small
+    // test object before any GPU work is spent.
+    const proof = await this.runPollerUploadProof(jobId);
+    if (!proof.ok) {
+      return { ok: false, reason: proof.reason, checks: res.checks ?? null };
+    }
+    return { ok: true, checks: res.checks ?? null };
+  }
+
+  // Prove the poller's own streaming PUT path with a small test
+  // object (Correction D extension, 30 Nov 2026). Mints an
+  // upload-ready for a 18-byte test file (the same payload the
+  // Worker-side preflight uses) and PUTs it through uploadClip —
+  // the exact code path the real clip takes, streaming from disk
+  // with Content-Length set. Returns { ok: true, r2Key } or
+  // { ok: false, reason }. A failure fails the preflight (the job
+  // stays claimed, no GPU is spent). The test object lands at a
+  // fresh upload identity (jobs/<jobId>/<uploadId>/clip.mp4) that
+  // can never satisfy `done` — a different upload_id, and done
+  // verifies the exact key + sha256 + length of the real clip —
+  // and the bucket's 1-day lifecycle rule cleans it up.
+  async runPollerUploadProof(jobId) {
+    const payload = Buffer.from('nova-r2-preflight\n');
+    const testPath = path.join(os.tmpdir(), `nova-preflight-${jobId}-${this.now()}.bin`);
+    try {
+      fs.writeFileSync(testPath, payload);
+      const { sha256, bytes } = await this.hashClip(testPath);
+      let ready;
+      try {
+        ready = await this.requestUploadReady(jobId, sha256, bytes);
+      } catch (err) {
+        return { ok: false, reason: `poller-proof-mint-failed: ${err?.message ?? err}` };
+      }
+      try {
+        await this.uploadClip(testPath, ready.uploadUrl, sha256, bytes);
+      } catch (err) {
+        return { ok: false, reason: `poller-proof-put-failed: ${err?.message ?? err}` };
+      }
+      this.log('info', 'upload-preflight-poller-proof', `job=${jobId} key=${ready.r2Key}`);
+      return { ok: true, r2Key: ready.r2Key };
+    } catch (err) {
+      return { ok: false, reason: `poller-proof-failed: ${err?.message ?? err}` };
+    } finally {
+      try { fs.unlinkSync(testPath); } catch { /* best-effort cleanup */ }
+    }
   }
 
   // Ask the Worker to mint a presigned PUT for a hashed clip
@@ -870,9 +924,14 @@ export class Poller {
   // Upload the job clip to a presigned PUT URL (ONE attempt). Streams
   // the file (never loads a 500 MB clip into RAM) with EXACTLY the
   // signed headers — Content-Type: video/mp4 and x-amz-meta-sha256:
-  // <sha256>. Any other header would break R2's signature check. The
-  // x-amz-meta-sha256 header is what the Worker verifies at `done` —
-  // it must match the uploaded bytes exactly.
+  // <sha256> — plus Content-Length: <bytes>. Content-Length is NOT in
+  // SignedHeaders, so it cannot break R2's signature check — but R2
+  // REQUIRES it on PUT: without it undici sends the stream body
+  // chunked and R2 answers 411 MissingContentLength (30 Nov 2026
+  // fresh-proof failure). The x-amz-meta-sha256 header is what the
+  // Worker verifies at `done` — it must match the uploaded bytes
+  // exactly. `bytes` must be the exact byte length of the file
+  // (from hashClip) — both callers always have it.
   // Throws a classified UploadError (Correction E):
   //  - 'signature': 403 SignatureDoesNotMatch (or any other 403) —
   //    the contract is wrong; NEVER retry the same PUT.
@@ -880,7 +939,10 @@ export class Poller {
   //    caller re-mints (bounded).
   //  - 'transient': network error, 429, or 5xx — bounded backoff retry.
   //  - 'http': any other 4xx — a client error a retry cannot fix.
-  async uploadClip(clipPath, uploadUrl, sha256) {
+  async uploadClip(clipPath, uploadUrl, sha256, bytes) {
+    if (!Number.isInteger(bytes) || bytes <= 0) {
+      throw new Error('uploadClip requires the exact clip byte length');
+    }
     let res;
     try {
       res = await this.fetchImpl(uploadUrl, {
@@ -888,6 +950,7 @@ export class Poller {
         headers: {
           'Content-Type': PULL_UPLOAD_CONTENT_TYPE,
           'x-amz-meta-sha256': sha256,
+          'Content-Length': String(bytes),
         },
         body: fs.createReadStream(clipPath),
         duplex: 'half',
@@ -935,7 +998,7 @@ export class Poller {
     for (let attempt = 1; attempt <= UPLOAD_MAX_PUT_ATTEMPTS; attempt++) {
       this.log('info', 'upload-state', `job=${jobId} state=uploading attempt=${attempt}/${UPLOAD_MAX_PUT_ATTEMPTS} key=${ready.r2Key}`);
       try {
-        await this.uploadClip(jobClip, ready.uploadUrl, sha256);
+        await this.uploadClip(jobClip, ready.uploadUrl, sha256, bytes);
         this.log('info', 'upload-state', `job=${jobId} state=uploaded key=${ready.r2Key}`);
         return { r2Key: ready.r2Key };
       } catch (err) {
@@ -943,15 +1006,18 @@ export class Poller {
         if (err.kind === 'signature' || err.kind === 'http' || err.kind === 'mint') throw err;
         if (err.kind === 'expired') {
           if (attempt >= UPLOAD_MAX_PUT_ATTEMPTS) throw err;
-          this.log('warn', 'upload-url-expired', `job=${jobId} re-minting (attempt ${attempt})`);
+          this.log('warn', 'upload-url-expired', `job=${jobId} error=${err.message} re-minting (attempt ${attempt})`);
           await mint();
           continue;
         }
         // transient: bounded backoff, same URL (same identity —
         // same bytes + same meta to the same key is idempotent).
+        // Log the underlying error, not just the kind — the 30 Nov
+        // 2026 fresh-proof run's first transient attempt went
+        // unlogged, leaving only the final 411 to diagnose from.
         if (attempt >= UPLOAD_MAX_PUT_ATTEMPTS) throw err;
         const delay = UPLOAD_RETRY_DELAYS_MS[attempt - 1] ?? UPLOAD_RETRY_DELAYS_MS[UPLOAD_RETRY_DELAYS_MS.length - 1];
-        this.log('warn', 'upload-retry', `job=${jobId} kind=transient attempt=${attempt} retrying in ${delay}ms`);
+        this.log('warn', 'upload-retry', `job=${jobId} kind=transient attempt=${attempt} error=${err.message} retrying in ${delay}ms`);
         await this.sleepImpl(delay);
       }
     }

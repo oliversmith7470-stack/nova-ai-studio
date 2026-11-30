@@ -407,10 +407,10 @@ test('processClaim: no permit leaves the job claimed (no result, no dispatch)', 
   });
   await poller.processClaim(makeClaim());
   // The preflight runs (and passes) before the permit wait, so its
-  // result is posted — but nothing else is: no failure, no dispatch,
-  // and the watchdog requeues the still-claimed job.
-  assert.equal(worker.results.filter((r) => r.body.state !== 'preflight').length, 0, 'no result posted except the preflight — the watchdog requeues');
-  assert.ok(worker.results.some((r) => r.body.state === 'preflight'), 'the preflight ran before the permit wait');
+  // result + the proof mint are posted — but nothing else is: no
+  // failure, no dispatch, and the watchdog requeues the
+  // still-claimed job.
+  assert.deepEqual(worker.results.map((r) => r.body.state), ['preflight', 'upload-ready'], 'no result posted except the preflight + the proof mint — the watchdog requeues');
   assert.equal(fake.calls.length, 0, 'nothing dispatched without a permit');
 });
 
@@ -437,12 +437,22 @@ test('processClaim: happy path consumes the permit, renders, uploads, posts done
   assert.equal(submits.length, 1);
   assert.equal(submits[0][1], executorJobId(claim.job.job_id, 0));
   assert.equal(submits[0][2], PROMPT);
-  // The upload PUT carried the sha of the clip bytes…
-  const put = worker.calls.find((c) => c.method === 'PUT-recorded');
+  // The upload PUT carried the sha of the clip bytes… (the preflight
+  // proof PUTs a 18-byte test object first, so find the PUT by hash,
+  // not by order).
+  const clipSha = createHash('sha256').update(clipBytes).digest('hex');
+  const put = worker.calls.find((c) => c.method === 'PUT-recorded' && c.sha256 === clipSha);
   assert.ok(put, 'R2 PUT happened');
-  assert.equal(put.headers['x-amz-meta-sha256'], createHash('sha256').update(clipBytes).digest('hex'));
+  assert.equal(put.headers['x-amz-meta-sha256'], clipSha);
   assert.equal(put.headers['Content-Type'], 'video/mp4');
+  assert.equal(put.headers['Content-Length'], String(clipBytes.length), 'the streamed PUT carries Content-Length (30 Nov 2026 411)');
   assert.equal(put.bytes, clipBytes.length);
+  // The preflight proof PUT the 18-byte test object first, through
+  // the same streaming path, with Content-Length set.
+  const proofPut = worker.calls.find((c) => c.method === 'PUT-recorded' && c.sha256 === createHash('sha256').update('nova-r2-preflight\n').digest('hex'));
+  assert.ok(proofPut, 'the preflight proof PUT ran before the GPU dispatch');
+  assert.equal(proofPut.headers['Content-Length'], '18');
+  assert.equal(proofPut.bytes, 18);
   // …and the done body matches it (a rendering heartbeat is also posted).
   const done = worker.results.find((r) => r.body.state === 'done').body;
   assert.equal(done.state, 'done');
@@ -451,14 +461,17 @@ test('processClaim: happy path consumes the permit, renders, uploads, posts done
   assert.ok(worker.results.some((r) => r.body.state === 'rendering'), 'heartbeat posted');
   // Correction-4 flow: the preflight ran before the GPU dispatch, the
   // mint was requested AFTER the clip was hashed, and done carries the
-  // upload-identity key the PUT actually used.
+  // upload-identity key the PUT actually used. The preflight proof
+  // mints first, so the clip mint is the LAST upload-ready (the proof
+  // mint carries the 18-byte test object).
   assert.ok(worker.results.some((r) => r.body.state === 'preflight'), 'preflight posted before dispatch');
-  const mint = worker.results.find((r) => r.body.state === 'upload-ready').body;
+  const realMint = worker.mints[worker.mints.length - 1];
+  const mint = worker.results.filter((r) => r.body.state === 'upload-ready').pop().body;
   assert.equal(mint.clip_sha256, done.clip_sha256);
   assert.equal(mint.clip_bytes, clipBytes.length);
-  assert.match(worker.mints[0].r2_key, new RegExp(`^jobs/${claim.job.job_id}/[0-9a-f]{32}/clip\\.mp4$`));
-  assert.equal(done.r2_key, worker.mints[0].r2_key);
-  assert.ok(put.url.startsWith(`https://r2.test/${worker.mints[0].r2_key}?`), 'PUT used the minted URL, not a claim-time URL');
+  assert.match(realMint.r2_key, new RegExp(`^jobs/${claim.job.job_id}/[0-9a-f]{32}/clip\\.mp4$`));
+  assert.equal(done.r2_key, realMint.r2_key);
+  assert.ok(put.url.startsWith(`https://r2.test/${realMint.r2_key}?`), 'PUT used the minted URL, not a claim-time URL');
   void dir;
 });
 
@@ -538,18 +551,44 @@ test('processClaim: preflight failure leaves the job claimed, nothing dispatched
   assert.equal(stillOk.ok, true);
 });
 
+test('processClaim: preflight proof PUT failure (411) leaves the job claimed, nothing dispatched', async (t) => {
+  const { apiState, poller, worker, fake } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    // The Worker-side preflight passes; the poller-side proof PUT is
+    // answered 411 MissingContentLength — the exact 30 Nov 2026
+    // fresh-proof failure, caught before any GPU work.
+    workerOptions: { putResults: [{ status: 411, body: 'MissingContentLength' }] },
+  });
+  await poller.processClaim(makeClaim());
+  // Only the preflight result + the proof mint are posted — the job
+  // stays claimed for the watchdog and no GPU work starts (no failed
+  // result is posted for a failed preflight).
+  assert.deepEqual(worker.results.map((r) => r.body.state), ['preflight', 'upload-ready'], 'only the preflight + the proof mint are posted');
+  assert.equal(worker.results.some((r) => r.body.state === 'failed'), false, 'a failed preflight never fails the job');
+  assert.equal(fake.calls.length, 0, 'no GPU work starts after a failed poller-proof preflight');
+  // The permit is NOT consumed — the watchdog can requeue the job and
+  // the next attempt retries the preflight, not the GPU.
+  const stillOk = commissioningAuthorised(apiState, {
+    jobCanonicalHash: HASH, origin: 'nova', keyId: 'worker',
+    checkpointSha256: CHECKPOINT_SHA256, nowMs: Date.now(),
+  });
+  assert.equal(stillOk.ok, true);
+});
+
 test('processClaim: signature mismatch stops without retry', async (t) => {
   const { config, poller, worker } = makePoller(t, {
     apiStateSetup: { licence: true, permitHash: HASH },
     workerOptions: {
-      putResults: [{ status: 403, body: '<?xml version="1.0"?><Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message></Error>' }],
+      // The first staged result is consumed by the preflight proof
+      // PUT; the signature defect is on the real clip PUT.
+      putResults: [{ status: 200 }, { status: 403, body: '<?xml version="1.0"?><Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message></Error>' }],
     },
   });
   const claim = makeClaim();
   writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
   await poller.processClaim(claim);
   const puts = worker.calls.filter((c) => c.method === 'PUT-recorded');
-  assert.equal(puts.length, 1, 'a signature defect is never retried on the same contract');
+  assert.equal(puts.length, 2, 'the proof PUT succeeds, then the clip PUT hits the signature defect once and is never retried');
   const failed = worker.results.find((r) => r.body.state === 'failed');
   assert.ok(failed, 'the job reports the diagnostic failure');
   assert.match(failed.body.error, /upload-signature-failed/, 'the failure names the signature defect');
@@ -559,45 +598,45 @@ test('processClaim: signature mismatch stops without retry', async (t) => {
 test('processClaim: transient 500 retries the PUT and succeeds', async (t) => {
   const { config, poller, worker } = makePoller(t, {
     apiStateSetup: { licence: true, permitHash: HASH },
-    workerOptions: { putResults: [{ status: 500, body: 'Internal Server Error' }, { status: 200 }] },
+    workerOptions: { putResults: [{ status: 200 }, { status: 500, body: 'Internal Server Error' }, { status: 200 }] },
   });
   const claim = makeClaim();
   writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
   await poller.processClaim(claim);
   const puts = worker.calls.filter((c) => c.method === 'PUT-recorded');
-  assert.equal(puts.length, 2, 'the transient PUT is retried on the same URL');
-  assert.equal(puts[0].url, puts[1].url, 'a transient retry reuses the same signed URL');
+  assert.equal(puts.length, 3, 'the proof PUT succeeds, then the transient clip PUT is retried once on the same URL');
+  assert.equal(puts[1].url, puts[2].url, 'a transient retry reuses the same signed URL');
   assert.ok(worker.results.some((r) => r.body.state === 'done'), 'the job completes');
 });
 
 test('processClaim: expired URL re-mints and succeeds', async (t) => {
   const { config, poller, worker } = makePoller(t, {
     apiStateSetup: { licence: true, permitHash: HASH },
-    workerOptions: { putResults: [{ status: 403, body: 'Request has expired' }] },
+    workerOptions: { putResults: [{ status: 200 }, { status: 403, body: 'Request has expired' }] },
   });
   const claim = makeClaim();
   writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
   await poller.processClaim(claim);
   const mints = worker.results.filter((r) => r.body.state === 'upload-ready');
-  assert.equal(mints.length, 2, 'the expired URL is re-minted once');
-  assert.notEqual(worker.mints[0].r2_key, worker.mints[1].r2_key, 'the retry mints a fresh upload identity');
+  assert.equal(mints.length, 3, 'the proof mint + the clip mint + one re-mint on expiry');
+  assert.notEqual(worker.mints[1].r2_key, worker.mints[2].r2_key, 'the retry mints a fresh upload identity');
   const puts = worker.calls.filter((c) => c.method === 'PUT-recorded');
-  assert.equal(puts.length, 2);
-  assert.notEqual(puts[0].url, puts[1].url, 'the retry uses the fresh URL');
+  assert.equal(puts.length, 3);
+  assert.notEqual(puts[1].url, puts[2].url, 'the retry uses the fresh URL');
   const done = worker.results.find((r) => r.body.state === 'done').body;
-  assert.equal(done.r2_key, worker.mints[1].r2_key, 'done carries the key that was actually uploaded');
+  assert.equal(done.r2_key, worker.mints[2].r2_key, 'done carries the key that was actually uploaded');
 });
 
 test('processClaim: repeated transient failures fail safely after the bound', async (t) => {
   const { config, poller, worker } = makePoller(t, {
     apiStateSetup: { licence: true, permitHash: HASH },
-    workerOptions: { putResults: [{ status: 500, body: 'boom' }, { status: 500, body: 'boom' }, { status: 500, body: 'boom' }, { status: 500, body: 'boom' }] },
+    workerOptions: { putResults: [{ status: 200 }, { status: 500, body: 'boom' }, { status: 500, body: 'boom' }, { status: 500, body: 'boom' }] },
   });
   const claim = makeClaim();
   writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
   await poller.processClaim(claim);
   const puts = worker.calls.filter((c) => c.method === 'PUT-recorded');
-  assert.equal(puts.length, 3, 'PUT attempts are bounded (3), never an unlimited loop');
+  assert.equal(puts.length, 4, 'the proof PUT succeeds, then the clip PUT attempts are bounded (3), never an unlimited loop');
   const failed = worker.results.find((r) => r.body.state === 'failed');
   assert.ok(failed, 'a failed result was posted');
   assert.match(failed.body.error, /R2 upload failed: 500/, 'the failure preserves the R2 status');
@@ -661,13 +700,13 @@ test('uploadClip: classifies signature, expired, transient and http failures', a
   };
   const stub = (status, body = '') => async (url, init) => { await drain(init); return { status, text: async () => body }; };
   const throwing = async (url, init) => { await drain(init); throw new Error('socket hang up'); };
-  // uploadClip(clipPath, uploadUrl, sha256) uses this.fetchImpl, so
+  // uploadClip(clipPath, uploadUrl, sha256, bytes) uses this.fetchImpl, so
   // swap the instance's fetchImpl per case. assert.rejects resolves
   // to undefined here, so capture the error with a try/catch helper.
   async function expectUploadError(fetch) {
     poller.fetchImpl = fetch;
     try {
-      await poller.uploadClip(p, 'https://r2.test/x', sha);
+      await poller.uploadClip(p, 'https://r2.test/x', sha, 4);
       assert.fail('expected an UploadError');
     } catch (err) {
       assert.ok(err instanceof UploadError, `expected UploadError, got ${err}`);
@@ -682,7 +721,32 @@ test('uploadClip: classifies signature, expired, transient and http failures', a
   assert.equal((await expectUploadError(stub(400, 'Bad Request'))).kind, 'http');
   assert.equal((await expectUploadError(throwing)).kind, 'transient');
   poller.fetchImpl = stub(200);
-  assert.equal(await poller.uploadClip(p, 'https://r2.test/x', sha), undefined, 'a 200 resolves with no error');
+  assert.equal(await poller.uploadClip(p, 'https://r2.test/x', sha, 4), undefined, 'a 200 resolves with no error');
+});
+
+test('uploadClip: sends Content-Length with the streamed PUT body', async (t) => {
+  const { dir, poller } = makePoller(t, { apiStateSetup: { licence: true } });
+  const p = path.join(dir, 'clip.mp4');
+  const bytes = Buffer.from('clip-bytes-0123456789');
+  fs.writeFileSync(p, bytes);
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  let seen = null;
+  poller.fetchImpl = async (url, init) => {
+    seen = init;
+    // Drain the stream the way a real PUT would.
+    const stream = init?.body;
+    if (stream && typeof stream.on === 'function') {
+      await new Promise((resolve) => { stream.on('data', () => {}); stream.on('end', resolve); stream.on('error', resolve); });
+    }
+    return { status: 200, text: async () => '' };
+  };
+  assert.equal(await poller.uploadClip(p, 'https://r2.test/x', sha, bytes.length), undefined);
+  assert.equal(seen.headers['Content-Length'], String(bytes.length), 'R2 requires Content-Length on PUT (30 Nov 2026 411)');
+  assert.equal(seen.headers['Content-Type'], 'video/mp4');
+  assert.equal(seen.headers['x-amz-meta-sha256'], sha);
+  // And without the byte length the call refuses rather than sending
+  // a chunked body R2 would 411.
+  await assert.rejects(() => poller.uploadClip(p, 'https://r2.test/x', sha), /exact clip byte length/);
 });
 
 // -- real clip validation ----------------------------------------------------
