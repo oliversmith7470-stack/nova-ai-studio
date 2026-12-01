@@ -76,9 +76,10 @@ export const LTX_CHECKPOINT = Object.freeze({
 });
 export const LTX_T5_MODEL_SOURCE =
   'sanderland/flux.1-schnell/pytorch/hf/1';
-// The Run 10 keyframes dataset (the owner's dataset). Per-job keyframes
-// ride a job-specific dataset in the future; the proof pair is the
-// default mount until then.
+// The Run 10 keyframes dataset (the owner's dataset) — the prompt-only
+// fallback mount. A job with its own keyframes attaches its per-job
+// dataset instead (job.params.keyframeDataset, prepared by the
+// poller); see _kernelMetadata.
 export const LTX_KEYFRAMES_DATASET =
   'oliversmithh/nova-ltx-proof-keyframes-20261124';
 
@@ -112,6 +113,20 @@ export function buildLtxNotebook({ job, manifest, provider, offline = true } = {
   }
   const promptJson = JSON.stringify(job.prompt);
   const jobIdJson = JSON.stringify(job.id);
+  // Per-job keyframes (1 Dec 2026): when the poller prepared a job
+  // dataset, the notebook conditions on THIS job's frames (first
+  // always; last only when the job supplied one — a single keyframe
+  // runs the single first-frame condition, the proven image-to-video
+  // shape). Without job keyframes the notebook is the Run 10 baseline
+  // verbatim (proof pair, first+last conditions).
+  const jobKeyframes = job.params?.keyframeDataset
+    ? {
+        dataset: job.params.keyframeDataset,
+        hasLast: job.params.keyframeHasLast === true,
+        firstSha256: job.params.keyframeFirstSha256 ?? null,
+        lastSha256: job.params.keyframeLastSha256 ?? null,
+      }
+    : null;
   const cells = [];
 
   cells.push(mdCell(
@@ -337,13 +352,25 @@ export function buildLtxNotebook({ job, manifest, provider, offline = true } = {
     `log("T5 tokenizer dir: %s (%s)" % (TOK2_DIR, tok2_files))\n` +
     `REPORT["t5_tokenizer"] = {"dir": TOK2_DIR, "files": tok2_files}\n` +
     `\n` +
-    `# --- Keyframes (private dataset mount) ---\n` +
-    `# Per-job keyframes: the sha256 asserts from the Run 10 proof pair are\n` +
-    `# NOT carried over (every job has its own keyframes). The 1024x576\n` +
-    `# size assert in the generation cell is the keyframe check.\n` +
-    `FIRST = find_one("/kaggle/input/**/first_frame.png", "first keyframe")\n` +
-    `LAST = find_one("/kaggle/input/**/last_frame.png", "last keyframe")\n` +
-    `REPORT["keyframes"] = {"first": FIRST, "last": LAST, "verified": "size-only (per-job keyframes)"}\n` +
+    (jobKeyframes
+      ? `# --- Keyframes (per-job dataset mount) ---\n` +
+        `# This job's keyframes ride its own private dataset\n` +
+        `# (${jobKeyframes.dataset}); the poller verified each source\n` +
+        `# SHA-256 against the claim and resized to 1024x576 before\n` +
+        `# upload. The size assert in the generation cell re-checks\n` +
+        `# the mounted frames.\n` +
+        `FIRST = find_one("/kaggle/input/**/first_frame.png", "first keyframe")\n` +
+        (jobKeyframes.hasLast
+          ? `LAST = find_one("/kaggle/input/**/last_frame.png", "last keyframe")\n`
+          : `LAST = None\n`) +
+        `REPORT["keyframes"] = {"first": FIRST, "last": LAST, "source": "job-dataset", "first_sha256": ${JSON.stringify(jobKeyframes.firstSha256)}, "last_sha256": ${JSON.stringify(jobKeyframes.lastSha256)}, "verified": "poller sha256-verified; size assert in generation cell"}\n`
+      : `# --- Keyframes (private dataset mount) ---\n` +
+        `# Per-job keyframes: the sha256 asserts from the Run 10 proof pair are\n` +
+        `# NOT carried over (every job has its own keyframes). The 1024x576\n` +
+        `# size assert in the generation cell is the keyframe check.\n` +
+        `FIRST = find_one("/kaggle/input/**/first_frame.png", "first keyframe")\n` +
+        `LAST = find_one("/kaggle/input/**/last_frame.png", "last keyframe")\n` +
+        `REPORT["keyframes"] = {"first": FIRST, "last": LAST, "verified": "size-only (per-job keyframes)"}\n`) +
     `\n` +
     `# --- disk after inventory (mounts are read-only; only pip + HF cache grew) ---\n` +
     `disk_after_inv = {}\n` +
@@ -522,18 +549,27 @@ export function buildLtxNotebook({ job, manifest, provider, offline = true } = {
     `                                "bf16_params": 0}`,
   ));
 
-  // Cell 6 — the generation (Run 10 cell 6, verbatim).
+  // Cell 6 — the generation (Run 10 cell 6, verbatim; a job keyframe
+  // without a last frame runs the single first-frame condition).
   cells.push(codeCell(
     `# THE GENERATION — one run only.\n` +
-    `first_img = Image.open(FIRST).convert("RGB")\n` +
-    `last_img = Image.open(LAST).convert("RGB")\n` +
-    `log("keyframes: first %s, last %s" % (first_img.size, last_img.size))\n` +
-    `assert first_img.size == (1024, 576) and last_img.size == (1024, 576)\n` +
-    `\n` +
-    `conditions = [\n` +
-    `    LTXVideoCondition(image=first_img, frame_index=0, strength=1.0),\n` +
-    `    LTXVideoCondition(image=last_img, frame_index=120, strength=1.0),\n` +
-    `]\n` +
+    (jobKeyframes && !jobKeyframes.hasLast
+      ? `first_img = Image.open(FIRST).convert("RGB")\n` +
+        `log("keyframes: first %s (single first-frame condition)" % (first_img.size,))\n` +
+        `assert first_img.size == (1024, 576)\n` +
+        `\n` +
+        `conditions = [\n` +
+        `    LTXVideoCondition(image=first_img, frame_index=0, strength=1.0),\n` +
+        `]\n`
+      : `first_img = Image.open(FIRST).convert("RGB")\n` +
+        `last_img = Image.open(LAST).convert("RGB")\n` +
+        `log("keyframes: first %s, last %s" % (first_img.size, last_img.size))\n` +
+        `assert first_img.size == (1024, 576) and last_img.size == (1024, 576)\n` +
+        `\n` +
+        `conditions = [\n` +
+        `    LTXVideoCondition(image=first_img, frame_index=0, strength=1.0),\n` +
+        `    LTXVideoCondition(image=last_img, frame_index=120, strength=1.0),\n` +
+        `]\n`) +
     `gen = torch.Generator(device="cuda").manual_seed(42)\n` +
     `step_times = []\n` +
     `step_vram = []\n` +
@@ -723,8 +759,14 @@ export class LtxKaggleExecutor extends KaggleExecutor {
   _kernelMetadata(job, manifest) {
     const meta = super._kernelMetadata(job, manifest);
     // Run 10 mounts: the checkpoint + T5 ride Kaggle Models (not a
-    // dataset), the keyframes ride the owner's keyframes dataset.
-    meta.dataset_sources = [LTX_KEYFRAMES_DATASET];
+    // dataset), the keyframes ride a dataset. A job with its own
+    // keyframes attaches its per-job dataset INSTEAD of the fixed
+    // proof dataset (exactly one first_frame.png in /kaggle/input, so
+    // the notebook's mount search is unambiguous); a prompt-only job
+    // keeps the proof-pair fallback.
+    meta.dataset_sources = job?.params?.keyframeDataset
+      ? [job.params.keyframeDataset]
+      : [LTX_KEYFRAMES_DATASET];
     meta.model_sources = [LTX_CHECKPOINT.modelSource, LTX_T5_MODEL_SOURCE];
     // The single pip install of pinned packages needs the kernel's
     // internet flag (Run 10 ran with internet on). The generation itself
@@ -747,7 +789,7 @@ export class LtxKaggleExecutor extends KaggleExecutor {
       `## Files`,
       ``,
       `- \`notebook.ipynb\` — the self-contained notebook (only this file is sent on push)`,
-      `- \`kernel-metadata.json\` — kernel metadata (GPU on, internet on for the pinned pip install, LTX checkpoint + T5 model mounts, keyframes dataset attached)`,
+      `- \`kernel-metadata.json\` — kernel metadata (GPU on, internet on for the pinned pip install, LTX checkpoint + T5 model mounts, ${job?.params?.keyframeDataset ? `per-job keyframes dataset \`${job.params.keyframeDataset}\`` : 'keyframes dataset'} attached)`,
       `- \`staging-manifest.json\` — the VDP-04 staging manifest (weights, text encoder, keyframes, packages)`,
       ``,
       `## Before the first push (Part B, human)`,

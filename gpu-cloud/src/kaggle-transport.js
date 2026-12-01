@@ -259,6 +259,56 @@ export class KaggleCliTransport {
     }
   }
 
+  // -- datasets (per-job keyframes) --------------------------------------
+  //
+  // Per-job keyframe frames ride a private per-job dataset (the
+  // executor attaches it via kernel-metadata dataset_sources). The
+  // poller creates it once per (job, scene) under a deterministic
+  // slug and waits for readiness before pushing the kernel.
+
+  // Dataset status. Returns { state: 'ready' | 'processing' }. An
+  // unparseable status throws — the caller must not read it as ready.
+  async datasetStatus(datasetId) {
+    if (typeof datasetId !== 'string' || datasetId.length === 0) {
+      throw new Error('KaggleCliTransport.datasetStatus requires a dataset id');
+    }
+    const output = await this._run(['datasets', 'status', datasetId]);
+    if (/ready/i.test(output)) return { state: 'ready' };
+    if (/process|pending|creating|queued/i.test(output)) return { state: 'processing' };
+    throw new Error(`kaggle datasets status returned an unparseable status for ${datasetId}`);
+  }
+
+  // Does this dataset exist? True when `datasets status` parses to a
+  // known state (ready or processing). False ONLY on a verified
+  // negative (the CLI explicitly reports 404 / not found). Any other
+  // failure throws: the caller must not read it as "absent" and
+  // create a duplicate.
+  async datasetExists(datasetId) {
+    if (typeof datasetId !== 'string' || datasetId.length === 0) {
+      throw new Error('KaggleCliTransport.datasetExists requires a dataset id');
+    }
+    try {
+      await this.datasetStatus(datasetId);
+      return true;
+    } catch (err) {
+      const out = String(err?.cliOutput ?? err?.message ?? '');
+      if (/404|not\s*found/i.test(out)) return false;
+      throw err;
+    }
+  }
+
+  // Create a private dataset from a local dir (must carry
+  // dataset-metadata.json + the frame files). Returns { ok: true }.
+  // Readiness is polled separately via datasetStatus — creation is
+  // asynchronous on Kaggle's side.
+  async datasetCreate(dir) {
+    if (typeof dir !== 'string' || dir.length === 0) {
+      throw new Error('KaggleCliTransport.datasetCreate requires a directory');
+    }
+    await this._run(['datasets', 'create', '-p', dir]);
+    return { ok: true };
+  }
+
   // Download a completed kernel's output and return the provider report
   // (the <jobId>.report.json the notebook writes). Returns the parsed
   // report object. Throws when the report is missing or unparseable —

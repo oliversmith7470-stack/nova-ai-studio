@@ -25,6 +25,8 @@ import {
   executorJobId,
   kernelIdFor,
   validateClip,
+  createActivationReader,
+  keyframeDatasetId,
   POLLER_KEY_ID,
   POLLER_ID,
   PULL_UPLOAD_CONTENT_TYPE,
@@ -132,7 +134,7 @@ function makeClaim({ jobId, hash = HASH, scenes = null, prompt = PROMPT } = {}) 
 // answers the preflight state; `doneQueue` stages [{ status, detail }]
 // responses for done posts; `putResults` stages [{ status, body }]
 // responses for R2 PUTs.
-function makeFakeWorker({ next = [], preflight, failedCheck, doneQueue: doneQueueOpt, putResults: putResultsOpt } = {}) {
+function makeFakeWorker({ next = [], preflight, failedCheck, doneQueue: doneQueueOpt, putResults: putResultsOpt, keyframes: kfMap = null } = {}) {
   const results = [];
   const calls = [];
   const mints = [];
@@ -219,17 +221,35 @@ function makeFakeWorker({ next = [], preflight, failedCheck, doneQueue: doneQueu
       }
       return { status: 200, json: async () => ({}), text: async () => '' };
     }
+    // Keyframe presigned GET: serve the staged bytes for a known URL.
+    if (method === 'GET' && kfMap && kfMap.has(url)) {
+      const buf = kfMap.get(url);
+      return {
+        status: 200,
+        arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+        json: async () => ({}),
+        text: async () => '',
+      };
+    }
     return { status: 404, json: async () => ({}), text: async () => '' };
   };
   return { fetchImpl, results, calls, mints };
 }
 
 // Fake transport + executor. `behaviour` controls the kernel lifecycle.
-function makeFakeKaggle({ exists = false, statusSequence = ['complete'] } = {}) {
+function makeFakeKaggle({ exists = false, statusSequence = ['complete'], datasetExists = false, datasetStatusSequence = ['ready'] } = {}) {
   const calls = [];
   let statusIdx = 0;
+  let datasetStatusIdx = 0;
   const transport = {
     exists: async (kernelId) => { calls.push(['exists', kernelId]); return exists; },
+    datasetExists: async (datasetId) => { calls.push(['datasetExists', datasetId]); return datasetExists; },
+    datasetCreate: async (dir) => { calls.push(['datasetCreate', dir]); return { ok: true }; },
+    datasetStatus: async (datasetId) => {
+      calls.push(['datasetStatus', datasetId]);
+      const state = datasetStatusSequence[Math.min(datasetStatusIdx++, datasetStatusSequence.length - 1)];
+      return { state };
+    },
     status: async (kernelId) => {
       calls.push(['status', kernelId]);
       const state = statusSequence[Math.min(statusIdx++, statusSequence.length - 1)];
@@ -244,7 +264,7 @@ function makeFakeKaggle({ exists = false, statusSequence = ['complete'] } = {}) 
   };
   const executor = {
     submit: async (job, manifest) => {
-      calls.push(['submit', job.id, job.prompt, manifest.modelId]);
+      calls.push(['submit', job.id, job.prompt, manifest.modelId, job.params]);
       return { kernelId: kernelIdFor('testuser', job.params.jobId, job.params.sceneIndex), packageDir: '/tmp/fake-package' };
     },
   };
@@ -261,13 +281,32 @@ function writeSceneClip(config, kernelId, bytes = Buffer.from('fake-mp4-bytes'))
   return p;
 }
 
-function makePoller(t, { configOverrides = {}, apiStateSetup = {}, workerNext = [], workerOptions = {}, kaggle = {}, validateClipImpl = null } = {}) {
+// Fake ffmpeg/ffprobe for keyframe preparation: ffmpeg writes the
+// output file (last arg), ffprobe reports the render dimensions.
+function makeFakeExec() {
+  const calls = [];
+  const execImpl = async (bin, args) => {
+    calls.push([bin, args]);
+    if (String(bin).includes('ffprobe')) {
+      return { stdout: JSON.stringify({ streams: [{ width: 1024, height: 576 }] }), stderr: '' };
+    }
+    fs.writeFileSync(args[args.length - 1], Buffer.from('fake-png-bytes'));
+    return { stdout: '', stderr: '' };
+  };
+  return { execImpl, calls };
+}
+
+function makePoller(t, { configOverrides = {}, apiStateSetup = {}, workerNext = [], workerOptions = {}, kaggle = {}, validateClipImpl = null, activation = null, keyframeBytes = null } = {}) {
   const dir = tempDir(t);
   const configPath = writeConfig(dir, configOverrides);
   const config = loadConfig(configPath);
   const { apiState, licenceRecord, permit } = makeApiState(dir, apiStateSetup);
-  const worker = makeFakeWorker({ next: workerNext, ...workerOptions });
+  const worker = makeFakeWorker({ next: workerNext, keyframes: keyframeBytes, ...workerOptions });
   const fake = makeFakeKaggle(kaggle);
+  const execFake = makeFakeExec();
+  // Default activation: not activated, valid — the permit path governs
+  // (the pre-1-Dec behaviour every existing test was written against).
+  const activationState = activation ?? { personalActivated: false, activationValid: true, reason: null };
   const poller = new Poller({
     config,
     secrets: { transportSecret: 'test-poller-secret', signingSecret: 'test-poller-signing-secret' },
@@ -278,8 +317,10 @@ function makePoller(t, { configOverrides = {}, apiStateSetup = {}, workerNext = 
     sleepImpl: async () => {},
     log: () => {},
     validateClipImpl: validateClipImpl ?? (async () => ({ ok: true, pixFmt: 'yuv420p', duration: 5, codec: 'h264' })),
+    activationImpl: { read: () => (typeof activationState === 'function' ? activationState() : activationState) },
+    execImpl: execFake.execImpl,
   });
-  return { dir, config, apiState, licenceRecord, permit, worker, fake, poller };
+  return { dir, config, apiState, licenceRecord, permit, worker, fake, poller, execFake };
 }
 
 // -- config + secrets -------------------------------------------------------
@@ -766,4 +807,230 @@ test('validateClip: real yuv420p MP4 passes, yuv444p fails', async (t) => {
   assert.match(badRes.reason, /yuv444p/);
   const missing = await validateClip(path.join(dir, 'nope.mp4'));
   assert.equal(missing.ok, false);
+});
+
+// -- activation-or-permit dispatch (1 Dec 2026) -------------------------------
+
+test('processClaim: activation authorises dispatch without a permit', async (t) => {
+  const { config, apiState, poller, worker, fake } = makePoller(t, {
+    apiStateSetup: { licence: true },
+    activation: { personalActivated: true, activationValid: true, reason: null },
+  });
+  const claim = makeClaim();
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  const submits = fake.calls.filter((c) => c[0] === 'submit');
+  assert.equal(submits.length, 1, 'dispatched on activation alone');
+  assert.ok(worker.results.some((r) => r.body.state === 'done'), 'job done');
+  // Nothing was consumed: the predicate still reports no permit.
+  const again = commissioningAuthorised(apiState, {
+    jobCanonicalHash: HASH, origin: 'nova', keyId: 'worker',
+    checkpointSha256: CHECKPOINT_SHA256, nowMs: Date.now(),
+  });
+  assert.equal(again.ok, false);
+  assert.equal(again.reason, 'no-permit');
+});
+
+test('processClaim: activation adopts and consumes a live permit', async (t) => {
+  const { config, apiState, poller, worker, fake } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    activation: { personalActivated: true, activationValid: true, reason: null },
+  });
+  const claim = makeClaim();
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  assert.equal(fake.calls.filter((c) => c[0] === 'submit').length, 1, 'dispatched');
+  assert.ok(worker.results.some((r) => r.body.state === 'done'), 'job done');
+  const again = commissioningAuthorised(apiState, {
+    jobCanonicalHash: HASH, origin: 'nova', keyId: 'worker',
+    checkpointSha256: CHECKPOINT_SHA256, nowMs: Date.now(),
+  });
+  assert.equal(again.ok, false);
+  assert.equal(again.reason, 'permit-consumed', 'the live permit was adopted + consumed');
+});
+
+test('processClaim: invalid activation blocks dispatch even with a permit', async (t) => {
+  const { apiState, poller, worker, fake } = makePoller(t, {
+    apiStateSetup: { licence: true, permitHash: HASH },
+    activation: { personalActivated: false, activationValid: false, reason: 'wrong-mode' },
+    configOverrides: { leaseMs: 2000, heartbeatIntervalMs: 1000 },
+  });
+  await poller.processClaim(makeClaim());
+  assert.equal(fake.calls.length, 0, 'nothing dispatched on an invalid activation file');
+  assert.ok(!worker.results.some((r) => r.body.state === 'done'), 'no done posted');
+  // The permit was NOT consumed (the predicate refused on
+  // activation-invalid before reaching it).
+  const stillOk = commissioningAuthorised(apiState, {
+    jobCanonicalHash: HASH, origin: 'nova', keyId: 'worker',
+    checkpointSha256: CHECKPOINT_SHA256, nowMs: Date.now(),
+  });
+  assert.equal(stillOk.ok, true, 'permit untouched');
+});
+
+test('createActivationReader: verified activated file reads activated', () => {
+  const reader = createActivationReader({
+    configPath: '/x/activation.conf',
+    readBaselineImpl: () => ({ flags: { publicProductionActivated: true, personalProductionActivated: true }, sha256: 'a'.repeat(64) }),
+    verifyImpl: () => ({ ok: true, flags: { publicProductionActivated: true, personalProductionActivated: true }, sha256: 'a'.repeat(64) }),
+  });
+  assert.deepEqual(reader.read(), { personalActivated: true, activationValid: true, reason: null });
+});
+
+test('createActivationReader: a verification failure latches until restart', () => {
+  let verifyOk = false;
+  const reader = createActivationReader({
+    configPath: '/x/activation.conf',
+    readBaselineImpl: () => ({ flags: { publicProductionActivated: false, personalProductionActivated: true }, sha256: 'a'.repeat(64) }),
+    verifyImpl: () => (verifyOk
+      ? { ok: true, flags: { publicProductionActivated: false, personalProductionActivated: true }, sha256: 'a'.repeat(64) }
+      : { ok: false, reason: 'wrong-mode' }),
+  });
+  assert.deepEqual(reader.read(), { personalActivated: false, activationValid: false, reason: 'wrong-mode' });
+  verifyOk = true;
+  assert.deepEqual(
+    reader.read(),
+    { personalActivated: false, activationValid: false, reason: 'wrong-mode' },
+    'latched: a later good verify does not re-authorise',
+  );
+});
+
+test('createActivationReader: missing file at startup reads not-activated but valid', () => {
+  const reader = createActivationReader({
+    configPath: '/x/activation.conf',
+    readBaselineImpl: () => ({ flags: { publicProductionActivated: false, personalProductionActivated: false }, sha256: null }),
+    verifyImpl: () => ({ ok: true, flags: { publicProductionActivated: false, personalProductionActivated: false }, sha256: null }),
+  });
+  assert.deepEqual(reader.read(), { personalActivated: false, activationValid: true, reason: null });
+});
+
+test('createActivationReader: startup strict failure fails closed', () => {
+  const reader = createActivationReader({
+    configPath: '/x/activation.conf',
+    readBaselineImpl: () => { throw new Error('strict verification failed'); },
+    verifyImpl: () => ({ ok: true, flags: { publicProductionActivated: true, personalProductionActivated: true }, sha256: 'a'.repeat(64) }),
+  });
+  assert.deepEqual(reader.read(), { personalActivated: false, activationValid: false, reason: 'startup-strict-failure' });
+});
+
+// -- per-job keyframes (1 Dec 2026) -------------------------------------------
+
+function keyframeSetup({ bytes = Buffer.from('fake-keyframe-image-bytes'), lastBytes = null, shaOverride = null } = {}) {
+  const sha = shaOverride ?? createHash('sha256').update(bytes).digest('hex');
+  const url = `https://r2.test/keyframes/${sha}?sig=test`;
+  const keyframes = { first: { sha256: sha, url } };
+  const map = new Map([[url, bytes]]);
+  let lastSha = null;
+  if (lastBytes) {
+    lastSha = createHash('sha256').update(lastBytes).digest('hex');
+    const lurl = `https://r2.test/keyframes/${lastSha}?sig=test`;
+    keyframes.last = { sha256: lastSha, url: lurl };
+    map.set(lurl, lastBytes);
+  }
+  const claim = makeClaim({ scenes: [{ index: 0, prompt: PROMPT, attempt: 1, keyframes }] });
+  return { claim, map, sha, lastSha };
+}
+
+test('processClaim: keyframe job downloads, verifies, creates the dataset, dispatches with keyframe params', async (t) => {
+  const { claim, map, sha } = keyframeSetup();
+  const { config, poller, worker, fake } = makePoller(t, {
+    apiStateSetup: { licence: true },
+    activation: { personalActivated: true, activationValid: true, reason: null },
+    keyframeBytes: map,
+  });
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  const expectedDataset = keyframeDatasetId('testuser', claim.job.job_id, 0);
+  assert.ok(fake.calls.some((c) => c[0] === 'datasetExists' && c[1] === expectedDataset), 'dataset existence checked');
+  const create = fake.calls.find((c) => c[0] === 'datasetCreate');
+  assert.ok(create, 'dataset created');
+  assert.ok(fs.existsSync(path.join(create[1], 'first_frame.png')), 'resized first frame staged');
+  assert.ok(fs.existsSync(path.join(create[1], 'dataset-metadata.json')), 'dataset metadata staged');
+  assert.ok(!fs.existsSync(path.join(create[1], 'first_source')), 'source bytes removed after resize');
+  const submits = fake.calls.filter((c) => c[0] === 'submit');
+  assert.equal(submits.length, 1, 'dispatched once');
+  assert.equal(submits[0][4].keyframeDataset, expectedDataset, 'executor job carries the job dataset');
+  assert.equal(submits[0][4].keyframeHasLast, false);
+  assert.equal(submits[0][4].keyframeFirstSha256, sha);
+  assert.ok(worker.results.some((r) => r.body.state === 'done'), 'job done');
+});
+
+test('processClaim: keyframe pair carries hasLast and both digests', async (t) => {
+  const { claim, map, sha, lastSha } = keyframeSetup({ lastBytes: Buffer.from('fake-last-frame-bytes') });
+  const { config, poller, fake } = makePoller(t, {
+    apiStateSetup: { licence: true },
+    activation: { personalActivated: true, activationValid: true, reason: null },
+    keyframeBytes: map,
+  });
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  const create = fake.calls.find((c) => c[0] === 'datasetCreate');
+  assert.ok(fs.existsSync(path.join(create[1], 'last_frame.png')), 'resized last frame staged');
+  const submits = fake.calls.filter((c) => c[0] === 'submit');
+  assert.equal(submits[0][4].keyframeHasLast, true);
+  assert.equal(submits[0][4].keyframeFirstSha256, sha);
+  assert.equal(submits[0][4].keyframeLastSha256, lastSha);
+});
+
+test('processClaim: keyframe hash mismatch fails the job, nothing dispatched', async (t) => {
+  const { claim, map } = keyframeSetup({ shaOverride: 'b'.repeat(64) });
+  const { poller, worker, fake } = makePoller(t, {
+    apiStateSetup: { licence: true },
+    activation: { personalActivated: true, activationValid: true, reason: null },
+    keyframeBytes: map,
+  });
+  await poller.processClaim(claim);
+  const failed = worker.results.find((r) => r.body.state === 'failed');
+  assert.ok(failed, 'job failed');
+  assert.match(failed.body.error, /keyframe-hash-mismatch/);
+  assert.equal(fake.calls.filter((c) => c[0] === 'submit').length, 0, 'no kernel pushed');
+  assert.equal(fake.calls.filter((c) => c[0] === 'datasetCreate').length, 0, 'no dataset created');
+});
+
+test('processClaim: an existing keyframe dataset is reused, not recreated', async (t) => {
+  const { claim, map } = keyframeSetup();
+  const { config, poller, fake } = makePoller(t, {
+    apiStateSetup: { licence: true },
+    activation: { personalActivated: true, activationValid: true, reason: null },
+    keyframeBytes: map,
+    kaggle: { datasetExists: true },
+  });
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  assert.equal(fake.calls.filter((c) => c[0] === 'datasetCreate').length, 0, 'no recreate');
+  assert.equal(fake.calls.filter((c) => c[0] === 'submit').length, 1, 'still dispatched');
+});
+
+test('processClaim: a resumed kernel skips keyframe preparation', async (t) => {
+  const { claim, map } = keyframeSetup();
+  const { config, poller, worker, fake } = makePoller(t, {
+    apiStateSetup: { licence: true },
+    activation: { personalActivated: true, activationValid: true, reason: null },
+    keyframeBytes: map,
+    kaggle: { exists: true },
+  });
+  writeSceneClip(config, kernelIdFor('testuser', claim.job.job_id, 0));
+  await poller.processClaim(claim);
+  assert.equal(fake.calls.filter((c) => c[0] === 'datasetExists').length, 0, 'no dataset work on resume');
+  assert.ok(!worker.calls.some((c) => c.url.includes('/keyframes/')), 'no keyframe download on resume');
+  assert.ok(worker.results.some((r) => r.body.state === 'done'), 'job done via resume');
+});
+
+test('verifyClaim: malformed keyframes are rejected, well-formed pass', async (t) => {
+  const { poller } = makePoller(t, { apiStateSetup: { licence: true } });
+  const good = makeClaim({
+    scenes: [{ index: 0, prompt: PROMPT, attempt: 1, keyframes: { first: { sha256: 'a'.repeat(64), url: 'https://r2.test/keyframes/x' } } }],
+  });
+  assert.equal(poller.verifyClaim(good).ok, true);
+  const badSha = makeClaim({
+    scenes: [{ index: 0, prompt: PROMPT, attempt: 1, keyframes: { first: { sha256: 'nope', url: 'https://r2.test/keyframes/x' } } }],
+  });
+  assert.equal(poller.verifyClaim(badSha).ok, false);
+  const badUrl = makeClaim({
+    scenes: [{ index: 0, prompt: PROMPT, attempt: 1, keyframes: { first: { sha256: 'a'.repeat(64), url: 'http://r2.test/keyframes/x' } } }],
+  });
+  assert.equal(poller.verifyClaim(badUrl).ok, false, 'non-https keyframe URL rejected');
+  const badLast = makeClaim({
+    scenes: [{ index: 0, prompt: PROMPT, attempt: 1, keyframes: { first: { sha256: 'a'.repeat(64), url: 'https://r2.test/keyframes/x' }, last: { sha256: 'a'.repeat(64) } } }],
+  });
+  assert.equal(poller.verifyClaim(badLast).ok, false, 'last frame without URL rejected');
 });

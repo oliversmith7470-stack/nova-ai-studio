@@ -1,0 +1,7 @@
+# D1 job exports (Closeout P6/P8): never commit these.
+# They contain production job records and must stay out of Git
+# and out of public deployment directories.
+cloudflare-deploy/exports/
+
+# Test tooling (miniflare) — installed locally, never committed.
+cloudflare-deploy/node_modules/

@@ -141,3 +141,20 @@ CREATE TABLE IF NOT EXISTS poller_heartbeat (
   last_poll_at INTEGER NOT NULL,
   last_job_id  TEXT
 );
+
+-- keyframes: per-job keyframe images staged via POST /api/keyframe
+-- (1 Dec 2026). One row per staged image, keyed by the SHA-256 of its
+-- bytes; the bytes live content-addressed in R2 (keyframes/<sha256>).
+-- owner_token_id binds the digest to the verified owner identity that
+-- staged it — /api/generate refuses a digest staged by any other
+-- identity. Rows are never auto-deleted: a digest may be referenced by
+-- several jobs, so retention is an operator decision, not a sweep.
+CREATE TABLE IF NOT EXISTS keyframes (
+  sha256         TEXT PRIMARY KEY,
+  owner_token_id TEXT NOT NULL,
+  content_type   TEXT NOT NULL,
+  bytes          INTEGER NOT NULL,
+  width          INTEGER NOT NULL,
+  height         INTEGER NOT NULL,
+  created_at     INTEGER NOT NULL
+);

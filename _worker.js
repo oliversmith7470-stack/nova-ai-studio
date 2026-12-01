@@ -1634,6 +1634,7 @@ const PULL_UPLOAD_ID_RE = /^[0-9a-f]{32}$/; // upload_id shape (32 random hex)
 const PULL_CLIP_KEY_RE = /^jobs\/([^/]+)\/([0-9a-f]{32})\/clip\.mp4$/; // clip key shape; group 1 = job id, group 2 = upload id
 const PULL_CLIP_MAX_AGE_MS = 24 * 60 * 60 * 1000; // a clip object older than this cannot be the current upload (staleness bound)
 const PULL_DOWNLOAD_URL_TTL_SEC = 15 * 60; // presigned GET expiry (15 min)
+const PULL_KEYFRAME_URL_TTL_SEC = 60 * 60; // keyframe presigned GET expiry (1 h — covers one claim's permit wait + dispatch download; a re-claim mints fresh URLs)
 const PULL_POLLER_MIN_INTERVAL_MS = 5000; // ≥ 1 poll per 5 s per poller id (429 above it)
 const PULL_MAX_CLIP_BYTES = 500 * 1024 * 1024; // design cap: 500 MB per clip
 const PULL_R2_BUCKET = "nova-clips"; // R2 Standard bucket (§4.1)
@@ -1645,7 +1646,31 @@ const PULL_POLLER_ID = "poller-1"; // the design authorises exactly one poller
 // in audience are different requests with different identity hashes, so
 // a public request can never become personal by changing a field, and a
 // personal request can never be replayed as a public one.
-const CANONICAL_REQUEST_VERSION = "canonical-request-v2";
+// v3 (1 Dec 2026, per-job keyframes): the canonical form gains an
+// OPTIONAL keyframes member ({ first, last? } SHA-256 digests) per
+// scene. A request without keyframes produces byte-identical v2 bytes,
+// so identity hashes — and therefore duplicate detection and permit
+// binding — are unchanged for every pre-v3 job; a request WITH
+// keyframes hashes differently when any keyframe changes, so a permit
+// or duplicate can never silently swap the conditioning image.
+const CANONICAL_REQUEST_VERSION = "canonical-request-v3";
+
+// Per-job keyframes (1 Dec 2026). The owner stages a keyframe image via
+// POST /api/keyframe (owner-token gated, gate fires before any byte is
+// inspected); the Worker validates the image structure, stores the
+// bytes content-addressed in R2 (keyframes/<sha256>), and records the
+// digest in D1. POST /api/generate then references keyframes by digest
+// (mirrors the NEXORA staged-keyframe pattern in
+// gpu-cloud/src/api-server/staging-store.js). The claim response carries
+// a short-lived presigned GET per referenced keyframe; the poller
+// downloads, re-verifies the digest, resizes to 1024x576, and rides
+// the frames to Kaggle in a per-job dataset. Bounds: the Worker checks
+// structure + dimensions (full decode is re-verified poller-side before
+// dispatch); 8 MiB covers a 2048x1152 production keyframe with room.
+const KEYFRAME_MAX_BYTES = 8 * 1024 * 1024;
+const KEYFRAME_MIN_DIM = 64;
+const KEYFRAME_MAX_DIM = 8192;
+const KEYFRAME_SHA256_RE = /^[0-9a-f]{64}$/;
 
 function phase3ApiMode(env) {
   return env.NOVA_API_MODE === "controlled-test"
@@ -1884,7 +1909,7 @@ function isStrictInteger(parsed, path, value) {
 
 const GENERATE_ALLOWED_SINGLE = new Set([
   "jobId", "mode", "prompt", "model", "frames", "resolution", "fps",
-  "audience", "nonCommercialPurpose"
+  "audience", "nonCommercialPurpose", "keyframes"
 ]);
 const GENERATE_ALLOWED_PLAN = new Set([
   "jobId", "mode", "scenes", "model", "frames", "resolution", "fps",
@@ -1902,6 +1927,17 @@ const GENERATE_ALLOWED_PLAN = new Set([
 // literal of the same five strings was removed — two identical copies
 // can drift.) Use .includes() on the array at the check sites below.
 
+// The canonical keyframes member (v3): { first, last? } with lowercase
+// digests, in fixed field order. Returns undefined when the scene
+// carries no keyframes, so the member is omitted entirely and the
+// canonical bytes stay identical to v2.
+function canonicalKeyframes(keyframes) {
+  if (!keyframes) return undefined;
+  const out = { first: keyframes.first };
+  if (keyframes.last) out.last = keyframes.last;
+  return out;
+}
+
 function buildCanonicalRequest(normalized) {
   let obj;
   if (normalized.mode === "single") {
@@ -1914,13 +1950,17 @@ function buildCanonicalRequest(normalized) {
       fps: 24,
       audience: normalized.audience
     };
+    const kf = canonicalKeyframes(normalized.scenes[0]?.keyframes);
+    if (kf) obj.keyframes = kf;
   } else {
     obj = {
       mode: "plan",
-      scenes: normalized.scenes.map((s) => ({
-        index: s.index,
-        prompt: s.prompt
-      })),
+      scenes: normalized.scenes.map((s) => {
+        const scene = { index: s.index, prompt: s.prompt };
+        const kf = canonicalKeyframes(s.keyframes);
+        if (kf) scene.keyframes = kf;
+        return scene;
+      }),
       model: "ltx-video-2b",
       frames: 121,
       resolution: "1024x576",
@@ -2030,16 +2070,60 @@ function validateGenerateBody(parsed) {
     return null;
   };
 
+  // Keyframe references (v3): { first: <sha256>, last?: <sha256> } —
+  // digests of images staged via POST /api/keyframe. Shape only here;
+  // existence + ownership are verified after the owner-token gate (a
+  // request without a valid owner token 401s before any staged-image
+  // lookup, so the gate never leaks which digests exist). Digests are
+  // normalised to lowercase so the canonical form is case-stable.
+  // Keyframes are personal-only (the LTX executor serves the personal
+  // audience exclusively): a public request carrying them is a 400,
+  // mirroring the nonCommercialPurpose rule above.
+  const checkKeyframes = (value, label) => {
+    if (audience !== "personal") {
+      return { ok: false, message: label + " is only valid for a personal audience." };
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return { ok: false, message: label + " must be an object with a first keyframe digest." };
+    }
+    for (const key of Object.keys(value)) {
+      if (key !== "first" && key !== "last") {
+        return { ok: false, message: "Unexpected field in " + label + ": " + key + "." };
+      }
+    }
+    const digest = (v) =>
+      typeof v === "string" && /^[0-9a-f]{64}$/i.test(v) ? v.toLowerCase() : null;
+    const first = digest(value.first);
+    if (!first) {
+      return { ok: false, message: label + ".first must be a SHA-256 hex digest." };
+    }
+    const keyframes = { first };
+    if (value.last !== undefined) {
+      const last = digest(value.last);
+      if (!last) {
+        return { ok: false, message: label + ".last must be a SHA-256 hex digest." };
+      }
+      keyframes.last = last;
+    }
+    return { ok: true, keyframes };
+  };
+
   if (body.mode === "single") {
     const promptError = checkPrompt(body.prompt, "prompt");
     if (promptError) return bad(promptError);
+    const scene = { index: 0, prompt: body.prompt };
+    if (body.keyframes !== undefined) {
+      const kf = checkKeyframes(body.keyframes, "keyframes");
+      if (!kf.ok) return bad(kf.message);
+      scene.keyframes = kf.keyframes;
+    }
     return {
       ok: true,
       normalized: {
         jobId: body.jobId,
         mode: "single",
         prompt: body.prompt,
-        scenes: [{ index: 0, prompt: body.prompt }],
+        scenes: [scene],
         audience,
         nonCommercialPurpose
       }
@@ -2059,7 +2143,7 @@ function validateGenerateBody(parsed) {
       return bad("Scene " + (s + 1) + " is invalid.");
     }
     for (const key of Object.keys(scene)) {
-      if (key !== "index" && key !== "prompt") {
+      if (key !== "index" && key !== "prompt" && key !== "keyframes") {
         return bad("Unexpected field in scene " + (s + 1) + ": " + key + ".");
       }
     }
@@ -2078,7 +2162,14 @@ function validateGenerateBody(parsed) {
     const promptError = checkPrompt(
       scene.prompt, "Scene " + scene.index + " prompt");
     if (promptError) return bad(promptError);
-    scenes.push({ index: scene.index, prompt: scene.prompt });
+    const normalizedScene = { index: scene.index, prompt: scene.prompt };
+    if (scene.keyframes !== undefined) {
+      const kf = checkKeyframes(
+        scene.keyframes, "Scene " + scene.index + " keyframes");
+      if (!kf.ok) return bad(kf.message);
+      normalizedScene.keyframes = kf.keyframes;
+    }
+    scenes.push(normalizedScene);
   }
   return {
     ok: true,
@@ -3600,6 +3691,380 @@ function capacityUnavailableBody() {
   };
 }
 
+// ------------------------------------------------- Per-job keyframes
+// POST /api/keyframe (1 Dec 2026): stage one keyframe image for later
+// reference by POST /api/generate. The owner-token gate fires BEFORE
+// the body is read or inspected — an unauthenticated submission 401s
+// without the Worker ever looking at the bytes, so the endpoint cannot
+// be used as an image-validation oracle. Validation is structural
+// (magic + dimension parse + chunk/marker walk, bounds-checked); the
+// poller fully decodes and re-verifies the digest before dispatch, so
+// a structurally-plausible-but-undecodable image fails loudly at
+// dispatch, never silently renders. Bytes are stored content-addressed
+// in R2 (keyframes/<sha256>) and the digest is recorded in D1 bound to
+// the verified owner identity; /api/generate refuses a digest that was
+// not staged by that identity.
+
+async function sha256BytesHex(buf) {
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+// Structural image validation. Returns { ok: true, contentType, width,
+// height } or { ok: false, message }. PNG: 8-byte magic, IHDR first
+// (13-byte payload), then a bounds-checked chunk walk that must reach
+// IEND exactly at the end of the buffer. JPEG: SOI, a marker walk that
+// must find a SOF0/SOF1/SOF2 dimension record and an SOS, and the file
+// must end with EOI. Dimensions must sit inside
+// [KEYFRAME_MIN_DIM, KEYFRAME_MAX_DIM] on both axes (the poller
+// centre-crops + resizes to the 1024x576 render size).
+function parseKeyframeImage(bytes) {
+  const bad = (message) => ({ ok: false, message });
+  if (!(bytes instanceof Uint8Array) || bytes.length < 16) {
+    return bad("The keyframe image is too small to be a valid image.");
+  }
+  const dimsOk = (w, h) =>
+    Number.isInteger(w) && Number.isInteger(h) &&
+    w >= KEYFRAME_MIN_DIM && w <= KEYFRAME_MAX_DIM &&
+    h >= KEYFRAME_MIN_DIM && h <= KEYFRAME_MAX_DIM;
+  // PNG
+  if (
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e &&
+    bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a &&
+    bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    const u32 = (o) =>
+      ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
+    const typeAt = (o) =>
+      String.fromCharCode(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]);
+    if (bytes.length < 8 + 8 + 13 + 4 || u32(8) !== 13 || typeAt(12) !== "IHDR") {
+      return bad("The keyframe image is not a valid PNG.");
+    }
+    const width = u32(16);
+    const height = u32(20);
+    if (!dimsOk(width, height)) {
+      return bad("The keyframe image dimensions are out of range.");
+    }
+    let offset = 8;
+    let sawIend = false;
+    while (offset + 8 <= bytes.length) {
+      const len = u32(offset);
+      const type = typeAt(offset + 4);
+      if (offset + 12 + len > bytes.length) {
+        return bad("The keyframe image is not a valid PNG.");
+      }
+      offset += 12 + len;
+      if (type === "IEND") {
+        sawIend = offset === bytes.length;
+        break;
+      }
+    }
+    if (!sawIend) {
+      return bad("The keyframe image is not a valid PNG.");
+    }
+    return { ok: true, contentType: "image/png", width, height };
+  }
+  // JPEG
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    if (bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
+      return bad("The keyframe image is not a valid JPEG.");
+    }
+    let offset = 2;
+    let width = 0;
+    let height = 0;
+    let sawSos = false;
+    while (offset + 4 <= bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        return bad("The keyframe image is not a valid JPEG.");
+      }
+      const marker = bytes[offset + 1];
+      if (marker === 0xd9) break; // EOI
+      if (marker === 0xda) { sawSos = true; break; } // SOS: entropy data follows
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+        offset += 2; // standalone marker, no length
+        continue;
+      }
+      const segLen = (bytes[offset + 2] << 8) | bytes[offset + 3];
+      if (segLen < 2 || offset + 2 + segLen > bytes.length) {
+        return bad("The keyframe image is not a valid JPEG.");
+      }
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+        if (segLen < 7) {
+          return bad("The keyframe image is not a valid JPEG.");
+        }
+        height = (bytes[offset + 5] << 8) | bytes[offset + 6];
+        width = (bytes[offset + 7] << 8) | bytes[offset + 8];
+      }
+      offset += 2 + segLen;
+    }
+    if (!sawSos || !dimsOk(width, height)) {
+      return bad(
+        width || height
+          ? "The keyframe image dimensions are out of range."
+          : "The keyframe image is not a valid JPEG."
+      );
+    }
+    return { ok: true, contentType: "image/jpeg", width, height };
+  }
+  return bad("The keyframe image must be a PNG or JPEG image.");
+}
+
+async function handleKeyframeUpload(request, env) {
+  const headers = corsHeaders(
+    request,
+    "Content-Type, X-NOVA-OWNER-TOKEN",
+    "POST, OPTIONS"
+  );
+  const respond = (status, data, extra) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { ...headers, ...(extra || {}) }
+    });
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+  if (request.method !== "POST") {
+    return respond(405, {
+      status: "failed",
+      message: "Only POST requests are allowed."
+    });
+  }
+
+  // Owner-token gate FIRST (before the body is read): the same gate as
+  // a personal /api/generate. Missing/wrong/revoked tokens fail closed
+  // with the same generic 401; an unconfigured Worker is a 500.
+  const ownerCheck = verifyOwnerToken(
+    env,
+    request.headers.get("X-NOVA-OWNER-TOKEN") || ""
+  );
+  if (!ownerCheck.ok) {
+    if (ownerCheck.reason === "not-configured") {
+      return respond(500, {
+        status: "failed",
+        message: "NOVA could not stage the keyframe. Please try again."
+      });
+    }
+    return respond(401, {
+      status: "failed",
+      message: "A valid owner token is required."
+    });
+  }
+  const verifiedOwnerTokenId = env.NOVA_OWNER_TOKEN_ID;
+  if (typeof verifiedOwnerTokenId !== "string" || verifiedOwnerTokenId.length === 0) {
+    return respond(500, {
+      status: "failed",
+      message: "NOVA could not stage the keyframe. Please try again."
+    });
+  }
+  // A personal request in PRODUCTION mode bypasses the controlled-test
+  // gate (same rule as /api/generate); in controlled-test mode the test
+  // key is still required.
+  const gate = phase3ApiMode(env) === "production"
+    ? null
+    : controlledTestGate(request, env);
+  if (gate) {
+    return respond(gate.status, { status: "failed", ...gate.body });
+  }
+
+  const db = env.NOVA_DB;
+  if (!db) {
+    return respond(500, {
+      status: "failed",
+      message: "NOVA could not stage the keyframe. Please try again."
+    });
+  }
+  if (!r2Endpoint(env)) {
+    return respond(503, {
+      status: "failed",
+      error: "r2-unavailable",
+      message: "Keyframe staging is not available right now. Please try again later."
+    });
+  }
+  const nowMs = Date.now();
+  const ipKey = await ipRateKey(env, request, "kf");
+  const rl = await rateLimitCheck(
+    db,
+    ipKey,
+    3600000,
+    PHASE3_GEN_LIMIT_PER_HOUR,
+    nowMs
+  );
+  if (!rl.allowed) {
+    return respond(
+      429,
+      {
+        status: "failed",
+        message: "Rate limit exceeded. Please try again later."
+      },
+      { "Retry-After": String(rl.retryAfter) }
+    );
+  }
+
+  let buf;
+  try {
+    buf = await request.arrayBuffer();
+  } catch {
+    return respond(400, {
+      status: "failed",
+      message: "Invalid request body."
+    });
+  }
+  if (buf.byteLength > KEYFRAME_MAX_BYTES) {
+    return respond(413, {
+      status: "failed",
+      message: "The keyframe image exceeds the allowed size."
+    });
+  }
+  const bytes = new Uint8Array(buf);
+  const parsedImage = parseKeyframeImage(bytes);
+  if (!parsedImage.ok) {
+    return respond(400, { status: "failed", message: parsedImage.message });
+  }
+  const declaredType = (request.headers.get("Content-Type") || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (declaredType !== parsedImage.contentType) {
+    return respond(400, {
+      status: "failed",
+      message: "The keyframe Content-Type does not match the image."
+    });
+  }
+
+  const sha256 = await sha256BytesHex(buf);
+  const key = "keyframes/" + sha256;
+
+  // Content-addressed: an identical re-stage by the same owner is an
+  // idempotent 200 (the object and row already exist).
+  const existing = await db
+    .prepare("SELECT sha256, owner_token_id FROM keyframes WHERE sha256 = ?")
+    .bind(sha256)
+    .first();
+  if (existing) {
+    if (existing.owner_token_id !== verifiedOwnerTokenId) {
+      return respond(409, {
+        status: "failed",
+        error: "keyframe-conflict",
+        message: "This keyframe digest is bound to a different owner identity."
+      });
+    }
+    return respond(200, {
+      status: "staged",
+      keyframe: {
+        sha256,
+        contentType: parsedImage.contentType,
+        bytes: buf.byteLength,
+        width: parsedImage.width,
+        height: parsedImage.height
+      }
+    });
+  }
+
+  // Store the bytes, then verify the stored object exists (a PUT 200
+  // alone completes nothing — the upload contract's rule), then record
+  // the digest. R2 first: a D1 row must never point at absent bytes.
+  const putUrl = await r2PresignedUrl(env, "PUT", key, 15 * 60);
+  if (!putUrl) {
+    return respond(503, {
+      status: "failed",
+      error: "r2-unavailable",
+      message: "Keyframe staging is not available right now. Please try again later."
+    });
+  }
+  let putRes;
+  try {
+    putRes = await fetch(putUrl, { method: "PUT", body: buf });
+  } catch (e) {
+    console.error("[NOVA] keyframe R2 PUT failed:", e && e.message);
+    return respond(500, {
+      status: "failed",
+      message: "NOVA could not stage the keyframe. Please try again."
+    });
+  }
+  if (!putRes.ok) {
+    console.error("[NOVA] keyframe R2 PUT status:", putRes.status);
+    return respond(500, {
+      status: "failed",
+      message: "NOVA could not stage the keyframe. Please try again."
+    });
+  }
+  const head = await r2HeadObject(env, key);
+  if (!head.exists) {
+    console.error("[NOVA] keyframe R2 verify failed for " + sha256.slice(0, 12));
+    return respond(500, {
+      status: "failed",
+      message: "NOVA could not stage the keyframe. Please try again."
+    });
+  }
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO keyframes
+         (sha256, owner_token_id, content_type, bytes, width, height, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      sha256,
+      verifiedOwnerTokenId,
+      parsedImage.contentType,
+      buf.byteLength,
+      parsedImage.width,
+      parsedImage.height,
+      nowMs
+    )
+    .run();
+  const row = await db
+    .prepare("SELECT sha256, owner_token_id FROM keyframes WHERE sha256 = ?")
+    .bind(sha256)
+    .first();
+  if (!row || row.owner_token_id !== verifiedOwnerTokenId) {
+    return respond(409, {
+      status: "failed",
+      error: "keyframe-conflict",
+      message: "This keyframe digest is bound to a different owner identity."
+    });
+  }
+  return respond(200, {
+    status: "staged",
+    keyframe: {
+      sha256,
+      contentType: parsedImage.contentType,
+      bytes: buf.byteLength,
+      width: parsedImage.width,
+      height: parsedImage.height
+    }
+  });
+}
+
+// Post-gate keyframe existence check for /api/generate: every digest
+// referenced by the normalized request must have a staged row bound to
+// the verified owner identity. Returns { ok: true } or
+// { ok: false, missing: [digest, ...] }.
+async function verifyStagedKeyframes(db, normalized, ownerTokenId) {
+  const digests = new Set();
+  for (const scene of normalized.scenes) {
+    if (scene.keyframes) {
+      digests.add(scene.keyframes.first);
+      if (scene.keyframes.last) digests.add(scene.keyframes.last);
+    }
+  }
+  if (digests.size === 0) return { ok: true };
+  const list = [...digests];
+  const placeholders = list.map(() => "?").join(", ");
+  const res = await db
+    .prepare(
+      `SELECT sha256 FROM keyframes
+        WHERE owner_token_id = ? AND sha256 IN (${placeholders})`
+    )
+    .bind(ownerTokenId, ...list)
+    .all();
+  const found = new Set(((res && res.results) || []).map((r) => r.sha256));
+  const missing = list.filter((d) => !found.has(d));
+  return missing.length === 0 ? { ok: true } : { ok: false, missing };
+}
+
 // ------------------------------------------------- POST /api/generate
 // Rev 2 §4.2 + §5.1, Rev 3 §C-1.4/§C-1.6/§C-2.1/§C-2.2, Rev 3.1 §A-3.1.1,
 // Rev 3.2 §B-3.2.1/§B-3.2.2/§B-3.2.8, Rev 3.3 §C-3.3.1, Rev 3.4 §C-3.4.1,
@@ -3762,8 +4227,10 @@ async function handleGenerate(request, env) {
   // no permitted provider exists for it, in either mode). A personal
   // request is admitted with the personal flag on, or admitted as
   // queued with needs_permit: true when the flag is off (visible on
-  // /api/status as 'waiting for permit'); the poller only dispatches
-  // it when the VM-side commissioningAuthorised() predicate passes.
+  // /api/status as 'waiting for permit'); the poller dispatches it
+  // when its live VM-side activation read authorises dispatch, or
+  // when the commissioningAuthorised() permit predicate passes
+  // (activation-or-permit, 1 Dec 2026).
   // (7) Poller liveness is NOT a gate at enqueue: a job queued while
   // the poller is offline waits for the poller to return (EX-PULL-1,
   // approved). Poller state is visible on /api/capacity.
@@ -3776,6 +4243,19 @@ async function handleGenerate(request, env) {
       status: "failed",
       error: "licence-undetermined",
       message: "Video generation is not available right now. Please try again later."
+    });
+  }
+  // Keyframe existence (post-gate): every referenced digest must have
+  // been staged by this verified owner identity. Runs after the owner
+  // gate, so an unauthenticated request 401s before any staged-image
+  // lookup — the gate never leaks which digests exist.
+  const kfCheck = await verifyStagedKeyframes(db, normalized, verifiedOwnerTokenId);
+  if (!kfCheck.ok) {
+    return respond(400, {
+      jobId,
+      status: "failed",
+      error: "keyframe-not-found",
+      message: "A referenced keyframe has not been staged. Stage it via POST /api/keyframe first."
     });
   }
   const needsPermit = !personalProductionActivated(env);
@@ -3835,6 +4315,9 @@ async function handleGenerate(request, env) {
   }
   if (normalized.mode === "single") {
     jobData.prompt = normalized.prompt;
+    if (normalized.scenes[0].keyframes) {
+      jobData.keyframes = normalized.scenes[0].keyframes;
+    }
   } else {
     jobData.scenes = normalized.scenes;
   }
@@ -6025,15 +6508,51 @@ async function handlePullNext(request, env) {
   }
   const plan =
     jobRecord.mode === "single"
-      ? [{ index: 0, prompt: jobRecord.prompt }]
+      ? [{
+          index: 0,
+          prompt: jobRecord.prompt,
+          ...(jobRecord.keyframes ? { keyframes: jobRecord.keyframes } : {})
+        }]
       : Array.isArray(jobRecord.scenes)
         ? jobRecord.scenes
         : [];
-  const scenes = plan.map((s) => ({
-    index: s.index,
-    prompt: s.prompt,
-    attempt: latestAttempts.get(s.index) || 1
-  }));
+  const scenes = [];
+  for (const s of plan) {
+    const scene = {
+      index: s.index,
+      prompt: s.prompt,
+      attempt: latestAttempts.get(s.index) || 1
+    };
+    if (s.keyframes) {
+      // Per-job keyframes: mint a short-lived presigned GET per frame.
+      // The poller downloads immediately at dispatch and re-verifies
+      // the digest; a re-claim mints fresh URLs. A mint failure fails
+      // closed (release the claim, 500) — a claim must never strand a
+      // keyframe job without its conditioning image.
+      const firstUrl = await r2PresignedUrl(
+        env, "GET", "keyframes/" + s.keyframes.first, PULL_KEYFRAME_URL_TTL_SEC
+      );
+      const lastUrl = s.keyframes.last
+        ? await r2PresignedUrl(
+            env, "GET", "keyframes/" + s.keyframes.last, PULL_KEYFRAME_URL_TTL_SEC
+          )
+        : null;
+      if (!firstUrl || (s.keyframes.last && !lastUrl)) {
+        await db
+          .prepare(
+            "UPDATE pull_queue SET state = 'queued', claimed_by = NULL, claimed_at = NULL, lease_until = NULL, heartbeat_at = NULL, updated_at = ? WHERE job_id = ? AND state = 'claimed'"
+          )
+          .bind(Date.now(), claimed.job_id)
+          .run();
+        return respond(500, { error: "keyframe_url_unavailable" });
+      }
+      scene.keyframes = { first: { sha256: s.keyframes.first, url: firstUrl } };
+      if (s.keyframes.last) {
+        scene.keyframes.last = { sha256: s.keyframes.last, url: lastUrl };
+      }
+    }
+    scenes.push(scene);
+  }
 
   // The claim response carries NO upload URL. The presigned PUT is
   // minted AFTER the clip is rendered and hashed (POST result
@@ -6742,6 +7261,9 @@ export default {
     // /api/motion-generate + /api/motion-status routes were retired
     // 25 Nov 2026 (Rev 2 §4.1) and fall through to the "Unknown API
     // path" 404 below.
+    if (url.pathname === "/api/keyframe") {
+      return handleKeyframeUpload(request, env);
+    }
     if (url.pathname === "/api/generate") {
       return handleGenerate(request, env);
     }

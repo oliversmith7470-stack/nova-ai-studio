@@ -215,3 +215,77 @@ test('LTX admission: the 121-frame profile needs 15.64 GB (16 GB admits, 15 GB r
   // An unmeasured config refuses fail-closed, never guesses.
   assert.equal(admitJob({ ...key, frames: 60 }, 16).reason, 'no-measured-profile');
 });
+
+// -- per-job keyframes (1 Dec 2026) -------------------------------------------
+
+test('buildLtxNotebook: a single job keyframe runs the single first-frame condition', () => {
+  const manifest = getStagingManifest('ltx-video-2b');
+  const sha = 'd'.repeat(64);
+  const job = makeJob({
+    params: {
+      audience: 'personal',
+      keyframeDataset: 'test-owner/nova-kf-abcdef012345-s0',
+      keyframeHasLast: false,
+      keyframeFirstSha256: sha,
+    },
+  });
+  const text = notebookText(buildLtxNotebook({ job, manifest, provider: 'kaggle-t4' }));
+  assert.ok(text.includes('per-job dataset mount'), 'job dataset inventory');
+  assert.ok(text.includes('test-owner/nova-kf-abcdef012345-s0'), 'dataset named');
+  assert.ok(text.includes(`"first_sha256": "${sha}"`), 'source digest recorded in the report');
+  assert.ok(text.includes('LAST = None'), 'no last frame hunted');
+  assert.ok(!text.includes('last_frame.png'), 'no last-frame mount search');
+  assert.ok(text.includes('single first-frame condition'));
+  assert.ok(text.includes('frame_index=0'));
+  assert.ok(!text.includes('frame_index=120'), 'no end condition without a last frame');
+  assert.ok(text.includes('assert first_img.size == (1024, 576)'), 'size assert stays');
+});
+
+test('buildLtxNotebook: a job keyframe pair keeps first+last conditions', () => {
+  const manifest = getStagingManifest('ltx-video-2b');
+  const job = makeJob({
+    params: {
+      audience: 'personal',
+      keyframeDataset: 'test-owner/nova-kf-abcdef012345-s0',
+      keyframeHasLast: true,
+      keyframeFirstSha256: 'd'.repeat(64),
+      keyframeLastSha256: 'e'.repeat(64),
+    },
+  });
+  const text = notebookText(buildLtxNotebook({ job, manifest, provider: 'kaggle-t4' }));
+  assert.ok(text.includes('last_frame.png'), 'last frame mounted');
+  assert.ok(text.includes('frame_index=0'));
+  assert.ok(text.includes('frame_index=120'), 'end condition kept for a pair');
+  assert.ok(text.includes(`"last_sha256": "${'e'.repeat(64)}"`));
+});
+
+test('buildLtxNotebook: no job keyframes keeps the Run 10 proof-pair cells', () => {
+  const manifest = getStagingManifest('ltx-video-2b');
+  const text = notebookText(buildLtxNotebook({ job: makeJob(), manifest, provider: 'kaggle-t4' }));
+  assert.ok(text.includes('private dataset mount'));
+  assert.ok(text.includes('last_frame.png'));
+  assert.ok(text.includes('frame_index=120'));
+  assert.ok(!text.includes('job-dataset'));
+});
+
+test('LtxKaggleExecutor: a keyframe job attaches its job dataset instead of the proof dataset', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nova-ltx-kf-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executor = new LtxKaggleExecutor({ packageDir: path.join(dir, 'packages') });
+  const manifest = getStagingManifest('ltx-video-2b');
+  const job = makeJob({
+    id: 'nova-job-ltx-kf',
+    params: {
+      audience: 'personal',
+      keyframeDataset: 'test-owner/nova-kf-abcdef012345-s0',
+      keyframeHasLast: false,
+      keyframeFirstSha256: 'd'.repeat(64),
+    },
+  });
+  await executor.submit(job, manifest);
+  const meta = JSON.parse(await readFile(path.join(dir, 'packages', 'nova-job-ltx-kf', 'kernel-metadata.json'), 'utf8'));
+  assert.deepEqual(meta.dataset_sources, ['test-owner/nova-kf-abcdef012345-s0']);
+  assert.deepEqual(meta.model_sources, [LTX_CHECKPOINT.modelSource, LTX_T5_MODEL_SOURCE], 'model mounts unchanged');
+  const readme = await readFile(path.join(dir, 'packages', 'nova-job-ltx-kf', 'README.md'), 'utf8');
+  assert.ok(readme.includes('test-owner/nova-kf-abcdef012345-s0'), 'README names the job dataset');
+});

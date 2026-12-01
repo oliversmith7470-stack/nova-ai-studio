@@ -53,6 +53,21 @@ case "$1 $2" in
       *) echo '[]'; exit 0 ;;
     esac
     ;;
+  "datasets status")
+    case "$STUB_MODE" in
+      "dataset-not-found") echo "404: dataset not found" >&2; exit 1 ;;
+      "dataset-processing") echo "processing" ;;
+      "dataset-garbage") echo "something entirely unparseable" ;;
+      "dataset-auth-fail") echo "401 Unauthorized" >&2; exit 1 ;;
+      *) echo "ready" ;;
+    esac
+    exit 0
+    ;;
+  "datasets create")
+    if [ "$STUB_MODE" = "dataset-create-fail" ]; then echo "create failed: quota" >&2; exit 1; fi
+    echo "Your private Dataset is being created. Please check progress at https://www.kaggle.com/datasets/test-owner/nova-kf-stub"
+    exit 0
+    ;;
   "kernels output")
     # $4 is the -p dir, $5 is the kernel slug
     dir="$4"
@@ -360,4 +375,39 @@ test('kaggleUsername: env pair, kaggle.json fallback, neither returns null', asy
   await writeFile(path.join(dir, '.kaggle', 'kaggle.json'), JSON.stringify({ username: 'json-owner', key: 'k' }));
   assert.equal(kaggleUsername({ env: {}, home: dir }), 'json-owner');
   assert.equal(kaggleUsername({ env: {}, home: '/nonexistent-home' }), null);
+});
+
+// -- datasets (per-job keyframes, 1 Dec 2026) --------------------------------
+
+test('datasetStatus maps ready / processing and rejects garbage', async (t) => {
+  assert.deepEqual(await makeTransport((await makeStub(t)).env).datasetStatus('test-owner/nova-kf-x'), { state: 'ready' });
+  assert.deepEqual(await makeTransport((await makeStub(t, 'dataset-processing')).env).datasetStatus('test-owner/nova-kf-x'), { state: 'processing' });
+  await assert.rejects(
+    async () => makeTransport((await makeStub(t, 'dataset-garbage')).env).datasetStatus('test-owner/nova-kf-x'),
+    /unparseable/,
+  );
+});
+
+test('datasetExists: verified negative only on 404; other failures throw', async (t) => {
+  assert.equal(await makeTransport((await makeStub(t)).env).datasetExists('test-owner/nova-kf-x'), true);
+  assert.equal(await makeTransport((await makeStub(t, 'dataset-processing')).env).datasetExists('test-owner/nova-kf-x'), true, 'processing still exists');
+  assert.equal(await makeTransport((await makeStub(t, 'dataset-not-found')).env).datasetExists('test-owner/nova-kf-x'), false);
+  await assert.rejects(
+    async () => makeTransport((await makeStub(t, 'dataset-auth-fail')).env).datasetExists('test-owner/nova-kf-x'),
+    /kaggle CLI failed/,
+    'an auth failure is never read as "absent"',
+  );
+});
+
+test('datasetCreate pushes the dir and records the invocation', async (t) => {
+  const { env, logPath } = await makeStub(t);
+  const transport = makeTransport(env);
+  assert.deepEqual(await transport.datasetCreate('/tmp/kf-dir'), { ok: true });
+  const log = await readFile(logPath, 'utf8');
+  assert.ok(log.includes('datasets create -p /tmp/kf-dir'));
+});
+
+test('datasetCreate failure is an error, never a success', async (t) => {
+  const { env } = await makeStub(t, 'dataset-create-fail');
+  await assert.rejects(() => makeTransport(env).datasetCreate('/tmp/kf-dir'), /kaggle CLI failed/);
 });

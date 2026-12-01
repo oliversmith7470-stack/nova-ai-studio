@@ -18,9 +18,13 @@
 //      ever pushed to Kaggle);
 //   3. the VM-side licence file (licenceSatisfiedFor — authoritative;
 //      the Worker's mirror is fail-fast only);
-//   4. the commissioning permit (commissioningAuthorised on the
-//      CLAIMED canonical hash — the operator issues a permit for the
-//      hash the enqueue response returned).
+//   4. dispatch authorisation: the live VM-side activation state
+//      (strict-verified activation.conf, re-read per claim) OR the
+//      commissioning permit (commissioningAuthorised on the CLAIMED
+//      canonical hash — the operator issues a permit for the hash the
+//      enqueue response returned). Activation authorises directly; a
+//      live permit for the job is then adopted + consumed so the
+//      ledger stays exact, but adoption never gates dispatch.
 // The poller calls executor.submit() directly, NOT executor.start():
 // start() requires a server-generated personal attestation that only
 // the API's (now disabled) submit path could mint. The four checks
@@ -72,6 +76,11 @@ import { fileURLToPath } from 'node:url';
 import { signApiCall } from '../api-server/auth.js';
 import { ApiStateStore } from '../api-server/state-store.js';
 import { licenceSatisfiedFor } from '../api-server/licence.js';
+import {
+  ACTIVATION_CONFIG_PATH,
+  readActivationConfigWithHash,
+  verifyActivationConfigFile,
+} from '../api-server/activation.js';
 import {
   commissioningAuthorised,
   consumeCommissioningPermit,
@@ -231,6 +240,10 @@ export function loadConfig(configPath) {
   if (typeof cfg.commissioningPermitPath === 'string' && cfg.commissioningPermitPath.length > 0) {
     config.commissioningPermitPath = cfg.commissioningPermitPath;
   }
+  config.activationConfigPath =
+    typeof cfg.activationConfigPath === 'string' && cfg.activationConfigPath.length > 0
+      ? cfg.activationConfigPath
+      : ACTIVATION_CONFIG_PATH;
   return config;
 }
 
@@ -259,6 +272,79 @@ export function loadSecrets({ env = process.env, secretEnvPath = null } = {}) {
     throw new Error('poller secret missing: NOVA_POLLER_SECRET and NOVA_POLLER_SIGNING_SECRET are required (environment or poller-secret.env)');
   }
   return { transportSecret, signingSecret };
+}
+
+// -- activation reader ------------------------------------------------------
+//
+// Live VM-side activation state for dispatch authorisation (1 Dec
+// 2026). Mirrors the API side's §3.3 discipline: the activation file
+// is strict-verified at startup (baseline) and re-verified at every
+// read; ANY verification failure latches — activation stays invalid
+// until the poller restarts (a controlled restart re-baselines). A
+// missing file with no baseline reads as both flags false (the permit
+// path governs). read() returns { personalActivated, activationValid,
+// reason }: personalActivated is true only on a verified file whose
+// personal flag is on; activationValid is false exactly when
+// verification failed (the commissioning predicate then refuses with
+// 'activation-invalid' — a broken activation file blocks even permit
+// dispatch: fail closed).
+export function createActivationReader({
+  configPath = ACTIVATION_CONFIG_PATH,
+  readBaselineImpl = readActivationConfigWithHash,
+  verifyImpl = verifyActivationConfigFile,
+  log = () => {},
+} = {}) {
+  let baseline = null;
+  let latchedFailure = null;
+  try {
+    const loaded = readBaselineImpl(configPath);
+    baseline = loaded.sha256 === null ? null : loaded.flags;
+  } catch (err) {
+    latchedFailure = 'startup-strict-failure';
+    log('error', 'activation-startup-failed', String(err?.message ?? err));
+  }
+  return {
+    read() {
+      if (latchedFailure) {
+        return { personalActivated: false, activationValid: false, reason: latchedFailure };
+      }
+      const v = verifyImpl(configPath, { expectedFlags: baseline });
+      if (!v.ok) {
+        latchedFailure = v.reason;
+        log('error', 'activation-verify-failed', `reason=${v.reason} (latched until restart)`);
+        return { personalActivated: false, activationValid: false, reason: v.reason };
+      }
+      return {
+        personalActivated: v.flags.personalProductionActivated === true,
+        activationValid: true,
+        reason: null,
+      };
+    },
+  };
+}
+
+// -- per-job keyframes ------------------------------------------------------
+//
+// A claimed scene may carry keyframes { first: {sha256, url}, last? }
+// (minted by the Worker at claim time). The poller downloads each
+// frame, re-verifies its SHA-256 against the claim, decodes +
+// centre-crops/resizes it to the 1024x576 render size, and rides the
+// frames to Kaggle in a per-job private dataset (deterministic slug,
+// so a re-claim reuses it). Any failure — download, digest mismatch,
+// undecodable bytes, dataset not ready — fails the scene loudly; the
+// poller NEVER falls back to the proof keyframes for a keyframe job
+// (that would silently render the wrong film).
+export const KEYFRAME_MAX_BYTES = 8 * 1024 * 1024; // mirrors the Worker staging cap
+export const KEYFRAME_DATASET_WAIT_MS = 5 * 60 * 1000;
+export const KEYFRAME_DATASET_POLL_MS = 10_000;
+
+export function keyframeDatasetSlug(jobId, sceneIndex) {
+  const hex = createHash('sha256').update(`${jobId}:${sceneIndex}`).digest('hex');
+  return `nova-kf-${hex.slice(0, 12)}-s${sceneIndex}`;
+}
+
+export function keyframeDatasetId(kaggleUsername, jobId, sceneIndex) {
+  return `${kaggleUsername}/${keyframeDatasetSlug(jobId, sceneIndex)}`;
 }
 
 // -- clip validation -------------------------------------------------------
@@ -335,6 +421,8 @@ export class Poller {
     },
     validateClipImpl = validateClip,
     concatenateClipsImpl = concatenateClips,
+    activationImpl = null,
+    execImpl = execFileAsync,
   } = {}) {
     if (!config) throw new Error('Poller requires config');
     if (!secrets || !secrets.transportSecret || !secrets.signingSecret) {
@@ -354,6 +442,11 @@ export class Poller {
     this.log = log;
     this.validateClipImpl = validateClipImpl;
     this.concatenateClipsImpl = concatenateClipsImpl;
+    this.execImpl = execImpl;
+    this.activationImpl = activationImpl ?? createActivationReader({
+      configPath: config.activationConfigPath ?? ACTIVATION_CONFIG_PATH,
+      log: this.log,
+    });
     this.stopped = false;
     this.consecutive401s = 0;
     this.backoffMs = 5000;
@@ -533,6 +626,18 @@ export class Poller {
       if (typeof scene?.prompt !== 'string' || scene.prompt.length === 0) {
         return { ok: false, reason: 'invalid-claim' };
       }
+      if (scene.keyframes !== undefined) {
+        const kf = scene.keyframes;
+        const frameOk = (f) =>
+          f && typeof f === 'object' && !Array.isArray(f) &&
+          typeof f.sha256 === 'string' && SHA256_RE.test(f.sha256) &&
+          typeof f.url === 'string' && f.url.startsWith('https://');
+        if (!kf || typeof kf !== 'object' || Array.isArray(kf) ||
+            !frameOk(kf.first) ||
+            (kf.last !== undefined && !frameOk(kf.last))) {
+          return { ok: false, reason: 'invalid-claim' };
+        }
+      }
     }
     return { ok: true };
   }
@@ -551,29 +656,41 @@ export class Poller {
     return null;
   }
 
-  // Wait for a permit for this job's hash, heartbeating every
-  // heartbeatIntervalMs. Returns { ok: true, permit } when a live
-  // permit authorises the job, or { ok: false, reason } when the wait
-  // runs out (the caller stops heartbeating and lets the watchdog
-  // requeue — a permit may be issued later, so the job is never
-  // failed for this). The wait is bounded to one lease from the claim.
+  // Wait for dispatch authorisation for this job: live activation OR
+  // a commissioning permit (1 Dec 2026). Activation is re-read from
+  // the strict activation file on every iteration; when personal
+  // production is activated, dispatch is authorised directly (the
+  // permit predicate's own contract: "the caller only invokes this
+  // predicate when the flag is off; a flag already on authorises
+  // through the ordinary path instead"). When activation is off, the
+  // permit path is unchanged: wait (heartbeating) for a live permit
+  // bound to this job's hash. Returns { ok: true, via: 'activation',
+  // activation } | { ok: true, via: 'permit', permit, activation } |
+  // { ok: false, reason, activation } when the wait runs out (the
+  // caller stops heartbeating and lets the watchdog requeue — a
+  // permit may be issued later, so the job is never failed for this).
+  // The wait is bounded to one lease from the claim.
   async waitForPermit(claim, claimedAtMs) {
     const job = claim.job;
     const deadline = claimedAtMs + this.config.leaseMs - PERMIT_WAIT_MARGIN_MS;
     for (;;) {
+      const activation = this.activationImpl.read();
+      if (activation.personalActivated && activation.activationValid) {
+        return { ok: true, via: 'activation', activation };
+      }
       const auth = commissioningAuthorised(this.apiState, {
         jobCanonicalHash: job.canonical_hash,
         origin: 'nova',
         keyId: 'worker',
-        personalActivated: false,
-        activationValid: true,
+        personalActivated: activation.personalActivated,
+        activationValid: activation.activationValid,
         checkpointSha256: CHECKPOINT_SHA256,
         jobHours: DEFAULT_JOB_BUDGET_HOURS,
         nowMs: this.now(),
       });
-      if (auth.ok) return { ok: true, permit: auth.permit };
+      if (auth.ok) return { ok: true, via: 'permit', permit: auth.permit, activation };
       if (this.now() >= deadline || this.stopped) {
-        return { ok: false, reason: auth.reason };
+        return { ok: false, reason: auth.reason, activation };
       }
       this.log('info', 'permit-wait', `job=${job.job_id} reason=${auth.reason}`);
       await this.heartbeat(job.job_id);
@@ -627,25 +744,54 @@ export class Poller {
       return;
     }
     this.log('info', 'upload-preflight-pass', `job=${jobId}`);
-    // 5. Commissioning permit (binds the claimed canonical hash). A
-    // missing permit is waited for, never a failure.
-    const permitRes = await this.waitForPermit(claim, claimedAtMs);
-    if (!permitRes.ok) {
-      this.log('warn', 'permit-wait-expired', `job=${jobId} reason=${permitRes.reason} (leaving claimed for the watchdog)`);
+    // 5. Dispatch authorisation: live activation OR a commissioning
+    // permit (binds the claimed canonical hash). Activation authorises
+    // directly; a live permit for this exact job is then adopted +
+    // consumed so the ledger stays exact (the API side's flag-on
+    // adoption), but adoption never gates dispatch. On the permit
+    // path, a missing permit is waited for, never a failure, and the
+    // permit is consumed exactly once per job, before the first push.
+    const authRes = await this.waitForPermit(claim, claimedAtMs);
+    if (!authRes.ok) {
+      this.log('warn', 'permit-wait-expired', `job=${jobId} reason=${authRes.reason} (leaving claimed for the watchdog)`);
       return;
     }
-    const permit = permitRes.permit;
-    // Consume the permit exactly once per job, before the first push.
-    const consumed = consumeCommissioningPermit(this.apiState, permit.permit_id, {
-      jobId,
-      nowMs: this.now(),
-    });
-    if (!consumed.ok) {
-      this.log('error', 'permit-consume-failed', `job=${jobId} reason=${consumed.reason}`);
-      await this.postResult(jobId, { state: 'failed', error: 'permit-consume-failed' });
-      return;
+    if (authRes.via === 'activation') {
+      this.log('info', 'activation-authorised', `job=${jobId}`);
+      const adopt = commissioningAuthorised(this.apiState, {
+        jobCanonicalHash: job.canonical_hash,
+        origin: 'nova',
+        keyId: 'worker',
+        personalActivated: authRes.activation.personalActivated,
+        activationValid: authRes.activation.activationValid,
+        checkpointSha256: CHECKPOINT_SHA256,
+        jobHours: DEFAULT_JOB_BUDGET_HOURS,
+        nowMs: this.now(),
+      });
+      if (adopt.ok) {
+        const consumed = consumeCommissioningPermit(this.apiState, adopt.permit.permit_id, {
+          jobId,
+          nowMs: this.now(),
+        });
+        if (consumed.ok) {
+          this.log('info', 'permit-adopted', `job=${jobId} permit=${adopt.permit.permit_id}`);
+        } else {
+          this.log('warn', 'permit-adopt-failed', `job=${jobId} reason=${consumed.reason} (activation authorises regardless)`);
+        }
+      }
+    } else {
+      const permit = authRes.permit;
+      const consumed = consumeCommissioningPermit(this.apiState, permit.permit_id, {
+        jobId,
+        nowMs: this.now(),
+      });
+      if (!consumed.ok) {
+        this.log('error', 'permit-consume-failed', `job=${jobId} reason=${consumed.reason}`);
+        await this.postResult(jobId, { state: 'failed', error: 'permit-consume-failed' });
+        return;
+      }
+      this.log('info', 'permit-consumed', `job=${jobId} permit=${permit.permit_id}`);
     }
-    this.log('info', 'permit-consumed', `job=${jobId} permit=${permit.permit_id}`);
 
     // 6. Render each scene (resume-or-push per scene), then assemble
     // the job clip and upload it.
@@ -717,6 +863,101 @@ export class Poller {
     }
   }
 
+  // Prepare a scene's job keyframes: download each frame from its
+  // claim-minted presigned URL, re-verify the SHA-256 against the
+  // claim, decode + centre-crop/resize to 1024x576, and ride the
+  // frames to Kaggle in a per-job private dataset (created if absent,
+  // then waited on until ready). Returns { datasetId, hasLast,
+  // firstSha256, lastSha256 }. Throws on any failure — the caller
+  // fails the job; there is no fallback to the proof keyframes.
+  async prepareSceneKeyframes(claim, scene) {
+    const jobId = claim.job.job_id;
+    const kf = scene.keyframes;
+    const slug = keyframeDatasetSlug(jobId, scene.index);
+    const datasetId = keyframeDatasetId(this.config.kaggleUsername, jobId, scene.index);
+    const dir = path.join(this.config.packageDir, slug);
+    fs.mkdirSync(dir, { recursive: true });
+
+    const stageFrame = async (frame, name) => {
+      const res = await this.fetchImpl(frame.url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(this.config.clientTimeoutMs),
+      });
+      if (res.status !== 200) {
+        throw new Error(`keyframe download failed for scene ${scene.index} ${name}: HTTP ${res.status}`);
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0 || buf.length > KEYFRAME_MAX_BYTES) {
+        throw new Error(`keyframe ${name} size out of range: ${buf.length} bytes`);
+      }
+      const sha = createHash('sha256').update(buf).digest('hex');
+      if (sha !== frame.sha256.toLowerCase()) {
+        throw new Error(
+          `keyframe-hash-mismatch: scene ${scene.index} ${name} downloaded ${sha.slice(0, 12)}… != claimed ${frame.sha256.slice(0, 12)}…`,
+        );
+      }
+      const srcPath = path.join(dir, `${name}_source`);
+      const outPath = path.join(dir, `${name}_frame.png`);
+      fs.writeFileSync(srcPath, buf);
+      try {
+        // Decode + centre-crop/resize to the render size. ffmpeg fails
+        // loudly on undecodable bytes — a structurally-plausible image
+        // that does not decode dies here, never inside the kernel.
+        await this.execImpl(this.config.ffmpegBin, [
+          '-y', '-i', srcPath,
+          '-vf', 'scale=1024:576:force_original_aspect_ratio=increase,crop=1024:576',
+          '-frames:v', '1', outPath,
+        ], { timeout: 120_000, maxBuffer: 1024 * 1024 });
+        const probe = await this.execImpl(this.config.ffprobeBin, [
+          '-v', 'error', '-select_streams', 'v:0',
+          '-show_entries', 'stream=width,height', '-of', 'json', outPath,
+        ], { timeout: 30_000, maxBuffer: 1024 * 1024 });
+        const stream = (JSON.parse(String(probe.stdout ?? '')).streams || [])[0];
+        if (!stream || stream.width !== 1024 || stream.height !== 576) {
+          throw new Error(`keyframe ${name} resize failed: ${stream?.width}x${stream?.height}`);
+        }
+      } finally {
+        try { fs.rmSync(srcPath, { force: true }); } catch { /* best-effort */ }
+      }
+      return outPath;
+    };
+
+    await stageFrame(kf.first, 'first');
+    if (kf.last) await stageFrame(kf.last, 'last');
+
+    // The dataset slug is deterministic per (job, scene) and its
+    // content is bound by the verified digests, so an existing dataset
+    // already holds these frames (a prior attempt created it from the
+    // same verified bytes). Create only when absent.
+    const exists = await this.transport.datasetExists(datasetId);
+    if (!exists) {
+      fs.writeFileSync(path.join(dir, 'dataset-metadata.json'), JSON.stringify({
+        title: `NOVA keyframes ${slug}`,
+        id: datasetId,
+        licenses: [{ name: 'CC0-1.0' }],
+      }, null, 2) + '\n');
+      await this.transport.datasetCreate(dir);
+      this.log('info', 'keyframe-dataset-created', `job=${jobId} scene=${scene.index} dataset=${datasetId}`);
+    }
+    const deadline = this.now() + KEYFRAME_DATASET_WAIT_MS;
+    for (;;) {
+      const st = await this.transport.datasetStatus(datasetId);
+      if (st.state === 'ready') break;
+      if (this.now() >= deadline || this.stopped) {
+        throw new Error(`keyframe dataset ${datasetId} not ready within ${KEYFRAME_DATASET_WAIT_MS}ms (state=${st.state})`);
+      }
+      await this.heartbeat(jobId);
+      await this.sleepImpl(KEYFRAME_DATASET_POLL_MS);
+    }
+    this.log('info', 'keyframe-dataset-ready', `job=${jobId} scene=${scene.index} dataset=${datasetId}`);
+    return {
+      datasetId,
+      hasLast: !!kf.last,
+      firstSha256: kf.first.sha256.toLowerCase(),
+      lastSha256: kf.last ? kf.last.sha256.toLowerCase() : null,
+    };
+  }
+
   // Dispatch one scene: resume the existing kernel when it is already
   // on Kaggle, else push a new one; then poll to a terminal state and
   // retrieve the clip. Returns the local clip path. Throws on failure
@@ -738,6 +979,14 @@ export class Poller {
       throw new Error(`kernel existence check failed for ${kernelId}: ${err?.message ?? err}`);
     }
     if (!exists) {
+      // Per-job keyframes ride a job-specific dataset (prepared +
+      // digest-verified here); the executor attaches it INSTEAD of
+      // the fixed proof dataset. A resume skips preparation — the
+      // kernel already carries its mounts.
+      let keyframePrep = null;
+      if (scene.keyframes) {
+        keyframePrep = await this.prepareSceneKeyframes(claim, scene);
+      }
       const execJob = {
         id: execId,
         modelId: LTX_MODEL_ID,
@@ -747,6 +996,16 @@ export class Poller {
           jobId,
           sceneIndex: scene.index,
           attempt: scene.attempt ?? 1,
+          ...(keyframePrep
+            ? {
+                keyframeDataset: keyframePrep.datasetId,
+                keyframeHasLast: keyframePrep.hasLast,
+                keyframeFirstSha256: keyframePrep.firstSha256,
+                ...(keyframePrep.lastSha256
+                  ? { keyframeLastSha256: keyframePrep.lastSha256 }
+                  : {}),
+              }
+            : {}),
         },
       };
       const submission = await this.executor.submit(execJob, manifest);
