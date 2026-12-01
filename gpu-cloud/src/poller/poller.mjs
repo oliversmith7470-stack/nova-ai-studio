@@ -103,6 +103,43 @@ export const POLLER_ID = 'poller-1';
 export const MAX_CLIP_BYTES = 500 * 1024 * 1024; // Worker cap (design §3.3)
 export const KAGGLE_POLL_INTERVAL_MS = 60_000; // CLI is rate-limited
 export const KERNEL_BACKSTOP_MS = 12 * 3600 * 1000; // Kaggle GPU session limit
+
+// Poll cadence vs the Worker's rate limit (tuned 1 Dec 2026). The
+// Worker stamps poller_heartbeat.last_poll_at at the END of each
+// /internal/jobs/next call and 429s (Retry-After: 60) any poll that
+// arrives < 5 s after that stamp (PULL_POLLER_MIN_INTERVAL_MS). The
+// old loop re-polled immediately after a 204, so every cycle earned
+// the 60 s penalty: 30 s hold + 60 s backoff ≈ 91 s effective
+// cadence, 23 poll-429s per 35 min. The fix is a minimum gap
+// between a poll response and the next poll: 7 s (5 s limit + 2 s
+// margin; server stamp -> client receipt -> next arrival only adds
+// RTT, so 7 s client-side is always > 5 s server-side) plus up to
+// 1 s jitter. Clean cadence ≈ 37 s (30 s hold + ~7 s gap) — faster
+// pickup than the penalised 91 s, with zero routine 429s. A 429
+// that still occurs honours Retry-After; without one it backs off
+// exponentially from 60 s, capped at 5 min, reset on success.
+export const POLL_MIN_GAP_MS = 7_000; // default; config pollMinGapMs overrides
+export const POLL_GAP_JITTER_MS = 1_000; // uniform [0, 1000) added to the gap
+export const POLL_429_BASE_MS = 60_000; // first 429 backoff without Retry-After
+export const POLL_429_MAX_MS = 300_000; // 429 backoff cap (Retry-After honoured up to this)
+
+// Parse a Retry-After header value (delta-seconds or HTTP-date) to
+// milliseconds, capped at POLL_429_MAX_MS. Returns null when the
+// header is absent or unparseable (caller falls back to exponential
+// backoff). Pure + exported for tests.
+export function parseRetryAfterMs(value, nowMs) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    return Math.min(Number(trimmed) * 1000, POLL_429_MAX_MS);
+  }
+  const when = Date.parse(trimmed);
+  if (Number.isFinite(when)) {
+    return Math.min(Math.max(when - nowMs, 0), POLL_429_MAX_MS);
+  }
+  return null;
+}
 export const PERMIT_WAIT_MARGIN_MS = 60_000; // stop heartbeating this far before lease end
 
 // Upload contract (correction-4 strengthened recovery, Claude verdict
@@ -210,6 +247,12 @@ export function loadConfig(configPath) {
     workerOrigin: origin.origin,
     pollerId: cfg.pollerId,
     pollHoldMs: num('pollHoldMs', 0, 30000),
+    // Optional (older configs predate it): minimum gap between a poll
+    // response and the next poll, so the loop never earns the
+    // Worker's 5 s-minimum-interval 429. Defaults to POLL_MIN_GAP_MS.
+    pollMinGapMs: cfg.pollMinGapMs === undefined
+      ? POLL_MIN_GAP_MS
+      : num('pollMinGapMs', 1000, 120000),
     pollRecheckMs: num('pollRecheckMs', 100),
     heartbeatIntervalMs: num('heartbeatIntervalMs', 1000),
     leaseMs: num('leaseMs', 1000),
@@ -415,6 +458,7 @@ export class Poller {
     fetchImpl = fetch,
     sleepImpl = sleep,
     nowImpl = () => Date.now(),
+    randomImpl = Math.random,
     log = (level, event, detail) => {
       const ts = new Date().toISOString();
       console.log(`${ts} ${level} ${event}${detail ? ' ' + detail : ''}`);
@@ -439,6 +483,7 @@ export class Poller {
     this.fetchImpl = fetchImpl;
     this.sleepImpl = sleepImpl;
     this.now = nowImpl;
+    this.randomImpl = randomImpl;
     this.log = log;
     this.validateClipImpl = validateClipImpl;
     this.concatenateClipsImpl = concatenateClipsImpl;
@@ -449,8 +494,10 @@ export class Poller {
     });
     this.stopped = false;
     this.consecutive401s = 0;
+    this.consecutive429s = 0;
     this.backoffMs = 5000;
     this.lastJobId = null;
+    this.lastPollEndedAt = null; // now() when the last poll response landed (min-gap clock)
   }
 
   stop() {
@@ -517,11 +564,13 @@ export class Poller {
     this.writeHealth('polling');
     if (res.status === 204) {
       this.consecutive401s = 0;
+      this.consecutive429s = 0;
       this.backoffMs = 5000;
       return { status: 'none' };
     }
     if (res.status === 200) {
       this.consecutive401s = 0;
+      this.consecutive429s = 0;
       this.backoffMs = 5000;
       const claim = await res.json();
       return { status: 'job', claim };
@@ -535,8 +584,25 @@ export class Poller {
       return { status: 'backoff', ms: 60_000 };
     }
     if (res.status === 429) {
-      this.log('warn', 'poll-429', 'polling too fast, backing off 60s');
-      return { status: 'backoff', ms: 60_000 };
+      // Honour Retry-After when the Worker sends one (it sends 60);
+      // otherwise exponential backoff 60 s -> 120 s -> ... capped at
+      // 5 min. Never below the min gap, so the retry itself cannot
+      // re-earn a 429. With the min-gap cadence this branch should
+      // never fire routinely — it is the safety net, not the rhythm.
+      this.consecutive429s += 1;
+      const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), this.now());
+      const exponentialMs = Math.min(
+        POLL_429_BASE_MS * 2 ** (this.consecutive429s - 1),
+        POLL_429_MAX_MS,
+      );
+      const ms = Math.max(retryAfterMs ?? exponentialMs, this.config.pollMinGapMs);
+      this.log(
+        'warn',
+        'poll-429',
+        `polling too fast, backing off ${Math.round(ms / 1000)}s`
+          + `${retryAfterMs !== null ? ' (Retry-After)' : ''} consecutive=${this.consecutive429s}`,
+      );
+      return { status: 'backoff', ms };
     }
     if (res.status === 503) {
       this.log('warn', 'poll-503', 'Worker unavailable, backing off');
@@ -550,6 +616,18 @@ export class Poller {
   async run() {
     this.log('info', 'poller-started', `worker=${this.config.workerOrigin} poller=${this.config.pollerId}`);
     while (!this.stopped) {
+      // Minimum inter-poll gap: the Worker 429s a poll arriving
+      // < 5 s after the previous call's end stamp, so never start a
+      // poll until pollMinGapMs (+ jitter) has passed since the last
+      // response landed. Job processing and backoff sleeps already
+      // exceed the gap, so this only paces the idle 204 rhythm.
+      if (this.lastPollEndedAt !== null) {
+        const waitMs = this.config.pollMinGapMs - (this.now() - this.lastPollEndedAt);
+        if (waitMs > 0) {
+          await this.sleepImpl(waitMs + Math.floor(this.randomImpl() * POLL_GAP_JITTER_MS));
+        }
+        if (this.stopped) break;
+      }
       let out;
       try {
         out = await this.pollOnce();
@@ -558,6 +636,7 @@ export class Poller {
         this.log('warn', 'poll-threw', String(err?.message ?? err));
         out = { status: 'backoff', ms: this.backoffMs };
       }
+      this.lastPollEndedAt = this.now();
       if (out.status === 'backoff') {
         await this.sleepImpl(out.ms);
         this.backoffMs = Math.min(this.backoffMs * 3, 60_000);

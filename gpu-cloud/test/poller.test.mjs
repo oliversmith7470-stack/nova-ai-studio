@@ -25,6 +25,9 @@ import {
   executorJobId,
   kernelIdFor,
   validateClip,
+  parseRetryAfterMs,
+  POLL_MIN_GAP_MS,
+  POLL_429_MAX_MS,
   createActivationReader,
   keyframeDatasetId,
   POLLER_KEY_ID,
@@ -412,6 +415,96 @@ test('pollOnce: 204 none, 200 job, 429 backoff 60s, 503 backoff, 401 x3 fatal', 
   assert.deepEqual(await p2.pollOnce(), { status: 'backoff', ms: 60_000 });
   assert.deepEqual(await p2.pollOnce(), { status: 'backoff', ms: 60_000 });
   await assert.rejects(p2.pollOnce(), PollerFatalError);
+});
+
+// -- poll cadence: min gap + 429 backoff (1 Dec 2026 tuning) -----------------
+
+test('parseRetryAfterMs: delta-seconds, HTTP-date, cap, garbage', async () => {
+  const now = Date.parse('2026-12-01T21:00:00Z');
+  assert.equal(parseRetryAfterMs('60', now), 60_000);
+  assert.equal(parseRetryAfterMs(' 5 ', now), 5_000);
+  assert.equal(parseRetryAfterMs('0', now), 0);
+  assert.equal(parseRetryAfterMs('99999', now), POLL_429_MAX_MS);
+  assert.equal(parseRetryAfterMs(new Date(now + 90_000).toUTCString(), now), 90_000);
+  assert.equal(parseRetryAfterMs(new Date(now - 5_000).toUTCString(), now), 0);
+  assert.equal(parseRetryAfterMs('soon', now), null);
+  assert.equal(parseRetryAfterMs('', now), null);
+  assert.equal(parseRetryAfterMs(null, now), null);
+  assert.equal(parseRetryAfterMs(undefined, now), null);
+});
+
+test('pollOnce 429: Retry-After honoured, else exponential, reset on success', async (t) => {
+  const { poller } = makePoller(t);
+  const queue = [
+    { status: 429, headers: { get: () => '12' } }, // Retry-After: 12 -> 12 s
+    { status: 429, headers: { get: () => null } }, // no header -> exponential #2 = 120 s
+    { status: 429 }, // no headers object at all -> exponential #3 = 240 s
+    { status: 429, headers: { get: () => null } }, // #4 = 480 s -> capped 300 s
+    { status: 204 }, // success resets the 429 counter
+    { status: 429, headers: { get: () => null } }, // #1 again = 60 s
+    { status: 429, headers: { get: () => '1' } }, // Retry-After 1 s, floored at the min gap
+  ];
+  poller.fetchImpl = async () => {
+    const item = queue.shift();
+    return { json: async () => ({}), text: async () => '', ...item };
+  };
+  assert.deepEqual(await poller.pollOnce(), { status: 'backoff', ms: 12_000 });
+  assert.deepEqual(await poller.pollOnce(), { status: 'backoff', ms: 120_000 });
+  assert.deepEqual(await poller.pollOnce(), { status: 'backoff', ms: 240_000 });
+  assert.deepEqual(await poller.pollOnce(), { status: 'backoff', ms: POLL_429_MAX_MS });
+  assert.deepEqual(await poller.pollOnce(), { status: 'none' });
+  assert.deepEqual(await poller.pollOnce(), { status: 'backoff', ms: 60_000 });
+  assert.deepEqual(await poller.pollOnce(), { status: 'backoff', ms: POLL_MIN_GAP_MS });
+});
+
+test('run: idle cadence holds the min gap after each 204 (no routine 429)', async (t) => {
+  const { poller } = makePoller(t);
+  // Fake clock: each poll simulates the Worker's 30 s hold, sleeps
+  // advance time. Jitter pinned to 0 for exact assertions.
+  let now = 1_000_000;
+  const pollStarts = [];
+  const sleeps = [];
+  poller.now = () => now;
+  poller.randomImpl = () => 0;
+  poller.sleepImpl = async (ms) => { sleeps.push(ms); now += ms; };
+  poller.fetchImpl = async () => {
+    pollStarts.push(now);
+    now += 30_000; // the long-poll hold elapses server-side
+    if (pollStarts.length >= 3) poller.stop();
+    return { status: 204, json: async () => null, text: async () => '' };
+  };
+  await poller.run();
+  // First poll immediate; each later poll starts exactly
+  // hold (30 s) + min gap (7 s) after the previous start — always
+  // > 5 s after the previous response stamp, so no 429 is earned.
+  assert.deepEqual(pollStarts, [1_000_000, 1_037_000, 1_074_000]);
+  assert.deepEqual(sleeps, [POLL_MIN_GAP_MS, POLL_MIN_GAP_MS]);
+});
+
+test('run: jitter stays within [gap, gap + 1s)', async (t) => {
+  const { poller } = makePoller(t);
+  let now = 5_000_000;
+  const sleeps = [];
+  poller.now = () => now;
+  poller.randomImpl = () => 0.999;
+  poller.sleepImpl = async (ms) => { sleeps.push(ms); now += ms; };
+  let polls = 0;
+  poller.fetchImpl = async () => {
+    polls += 1;
+    if (polls >= 2) poller.stop();
+    return { status: 204, json: async () => null, text: async () => '' };
+  };
+  await poller.run();
+  assert.equal(sleeps.length, 1);
+  assert.ok(sleeps[0] >= POLL_MIN_GAP_MS && sleeps[0] < POLL_MIN_GAP_MS + 1000);
+});
+
+test('poller config: pollMinGapMs defaults, overrides, and validates', async (t) => {
+  const dir = tempDir(t);
+  assert.equal(loadConfig(writeConfig(dir)).pollMinGapMs, POLL_MIN_GAP_MS);
+  assert.equal(loadConfig(writeConfig(dir, { pollMinGapMs: 9000 })).pollMinGapMs, 9000);
+  assert.throws(() => loadConfig(writeConfig(dir, { pollMinGapMs: 10 })), /pollMinGapMs/);
+  assert.throws(() => loadConfig(writeConfig(dir, { pollMinGapMs: 999999 })), /pollMinGapMs/);
 });
 
 // -- processClaim: rejections ----------------------------------------------
