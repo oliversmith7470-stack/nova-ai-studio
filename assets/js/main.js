@@ -957,6 +957,203 @@ async function novaRetryScene(jobId, sceneIndexArg) {
   }
 }
 
+/* ---------- Scene download + preview (2 Dec 2026 download fix) ----------
+   /api/download requires the X-NOVA-JOB-TOKEN header. A plain link
+   navigation and a <video> element cannot send headers, so both
+   used to land on 401. The page now fetches /api/download with the
+   header and format=json, receives the short-lived presigned R2
+   URL, and then navigates (download — the presigned URL carries
+   the attachment disposition) or plays it (preview — native Range
+   seeking; media playback needs no CORS). The Android app stays
+   compatible: its subresource intercept passes this fetch through
+   (header already present), its in-app host rule keeps the R2
+   navigation in-app, and its DownloadListener saves the file. */
+
+function novaSceneIndexFromDownloadUrl(url) {
+  try {
+    const parsed = new URL(url, window.location.origin);
+    const scene = Number(parsed.searchParams.get("scene") || "0");
+    return Number.isInteger(scene) && scene >= 0 ? scene : 0;
+  } catch (error) {
+    return 0;
+  }
+}
+
+async function novaRequestSceneUrl(job, sceneIndex) {
+  let response;
+  try {
+    response = await fetch(
+      "/api/download?jobId=" +
+        encodeURIComponent(job.id) +
+        "&scene=" +
+        encodeURIComponent(String(sceneIndex)) +
+        "&format=json",
+      {
+        method: "GET",
+        headers: {
+          "X-NOVA-JOB-TOKEN": job.accessToken
+        }
+      }
+    );
+  } catch (error) {
+    throw new Error("Network error — check your connection and try again.");
+  }
+
+  const data = await response.json().catch(() => ({}));
+
+  if (response.status === 401) {
+    throw new Error(
+      "NOVA could not authenticate this saved job in this browser."
+    );
+  }
+  if (response.status === 410) {
+    throw new Error(
+      "This video expired after 24 hours and can no longer be downloaded."
+    );
+  }
+  if (!response.ok || !data || typeof data.downloadUrl !== "string") {
+    throw new Error(
+      data.message || "NOVA could not prepare this download. Please try again."
+    );
+  }
+  return data.downloadUrl;
+}
+
+const novaDownloadsInFlight = {};
+
+async function novaDownloadScene(jobId, sceneIndexArg) {
+  const sceneIndex = Number(sceneIndexArg);
+  const job = novaGetJob(jobId);
+  if (!job || !job.accessToken || !Number.isInteger(sceneIndex)) return;
+
+  const flightKey = jobId + ":" + sceneIndex;
+  if (novaDownloadsInFlight[flightKey]) return;
+  novaDownloadsInFlight[flightKey] = true;
+
+  // The generate-status line only: updateMotionStatus would wipe
+  // the preview area for non-completed states.
+  updateMotionGenerateStatus(
+    "Preparing download for Scene " + (sceneIndex + 1) + "…",
+    "queued"
+  );
+
+  try {
+    const url = await novaRequestSceneUrl(job, sceneIndex);
+    const link = document.createElement("a");
+    link.href = url;
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    updateMotionGenerateStatus(
+      "Download started for Scene " + (sceneIndex + 1) + ".",
+      "completed"
+    );
+  } catch (error) {
+    updateMotionGenerateStatus(
+      "Download failed: " +
+        ((error && error.message) || "please try again."),
+      "failed"
+    );
+  } finally {
+    delete novaDownloadsInFlight[flightKey];
+  }
+}
+
+function novaPreviewMessage(preview, message, jobId, sceneIndex) {
+  preview.replaceChildren();
+  const note = document.createElement("p");
+  note.className = "motion-note";
+  note.textContent = message;
+  if (jobId && Number.isInteger(sceneIndex)) {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "motion-retry-button";
+    retry.textContent = "Retry preview";
+    retry.setAttribute("data-nova-click", "novaPreviewScene");
+    retry.setAttribute("data-nova-arg", jobId);
+    retry.setAttribute("data-nova-arg2", String(sceneIndex));
+    note.appendChild(document.createTextNode(" "));
+    note.appendChild(retry);
+  }
+  preview.appendChild(note);
+}
+
+async function novaLoadPreview(jobId, sceneIndex, retried) {
+  const preview = document.getElementById("motionPreview");
+  if (!preview) return;
+
+  const job = novaGetJob(jobId);
+  if (!job || !job.accessToken) {
+    novaPreviewMessage(
+      preview,
+      "Preview unavailable: this saved job has no access token in this browser.",
+      null,
+      null
+    );
+    return;
+  }
+
+  preview.replaceChildren();
+  const loading = document.createElement("p");
+  loading.className = "motion-note";
+  loading.textContent = "Loading preview…";
+  preview.appendChild(loading);
+
+  try {
+    const url = await novaRequestSceneUrl(job, sceneIndex);
+
+    const video = document.createElement("video");
+    video.controls = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    video.style.width = "100%";
+    video.style.borderRadius = "12px";
+    video.addEventListener("error", () => {
+      // Presigned URLs live 15 minutes; a stale one fails on load
+      // or seek. Re-request a fresh URL once before giving up.
+      if (!retried) {
+        novaLoadPreview(jobId, sceneIndex, true);
+        return;
+      }
+      novaPreviewMessage(
+        preview,
+        "The preview could not be loaded.",
+        jobId,
+        sceneIndex
+      );
+      updateMotionGenerateStatus("The preview could not be loaded.", "failed");
+    });
+    video.src = url;
+
+    preview.replaceChildren();
+    preview.appendChild(video);
+
+    updateMotionStatus("Video generation completed.", "completed");
+  } catch (error) {
+    novaPreviewMessage(
+      preview,
+      (error && error.message) || "The preview could not be loaded.",
+      jobId,
+      sceneIndex
+    );
+    updateMotionGenerateStatus(
+      (error && error.message) || "The preview could not be loaded.",
+      "failed"
+    );
+  }
+}
+
+async function novaPreviewScene(jobId, sceneIndexArg) {
+  const sceneIndex = Number(sceneIndexArg);
+  if (!Number.isInteger(sceneIndex)) return;
+  novaLoadPreview(jobId, sceneIndex, false);
+  const preview = document.getElementById("motionPreview");
+  if (preview) {
+    preview.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
 async function generateMotionVideo() {
   if (!novaMotionPlan || !novaMotionPlan.scenes.length) {
     updateMotionStatus(
@@ -1209,7 +1406,7 @@ async function generateMotionVideo() {
     );
 
     if (result.videoUrl || result.downloadUrl) {
-      displayMotionVideo(result.videoUrl || result.downloadUrl);
+      displayMotionVideo(result.videoUrl || result.downloadUrl, job.id);
     }
 
     // Verify the persistent server record after the visibility window.
@@ -1255,11 +1452,23 @@ async function generateMotionVideo() {
   }
 }
 
-function displayMotionVideo(videoUrl) {
+function displayMotionVideo(videoUrl, jobId) {
   const preview = document.getElementById("motionPreview");
 
   if (!preview || !videoUrl) return;
 
+  // Token-gated download route: resolve the presigned URL with the
+  // job-token header first (a bare <video src> would 401).
+  if (
+    typeof videoUrl === "string" &&
+    videoUrl.startsWith("/api/download") &&
+    jobId
+  ) {
+    novaLoadPreview(jobId, novaSceneIndexFromDownloadUrl(videoUrl), false);
+    return;
+  }
+
+  // Legacy/external URL (pre-Phase-3 records): direct src.
   preview.replaceChildren();
 
   const video = document.createElement("video");
@@ -1706,7 +1915,7 @@ async function novaSyncJobFromServer(jobId) {
         }
       } else {
         delete novaJobPollCounts[jobId];
-        if (data.downloadUrl) displayMotionVideo(data.downloadUrl);
+        if (data.downloadUrl) displayMotionVideo(data.downloadUrl, jobId);
       }
 
       return true;
@@ -10017,9 +10226,24 @@ function novaRenderJobs() {
         .filter(scene => scene.status === "failed" || scene.status === "timed-out")
         .map(scene => `<button type="button" class="motion-retry-button" data-nova-click="novaRetryScene" data-nova-arg="${novaEscape(job.id)}" data-nova-arg2="${scene.index}">Retry Scene ${scene.index + 1}</button>`)
         .join("");
-      const download = job.downloadUrl
-        ? `<br><a href="${novaEscape(job.downloadUrl)}">Download video</a>`
-        : "";
+      // Download fix (2 Dec 2026): /api/download needs the job-token
+      // header, which a plain <a href> cannot send (it landed on
+      // 401). Per-scene buttons fetch the presigned URL with the
+      // header instead (novaDownloadScene / novaPreviewScene). A
+      // scene is downloadable exactly when the server reported a
+      // downloadUrl for it (stored locally as scene.videoUrl).
+      const readyScenes = (Array.isArray(job.scenes) ? job.scenes : [])
+        .filter(scene => scene.videoUrl)
+        .map(scene => scene.index);
+      if (!readyScenes.length && job.downloadUrl) {
+        readyScenes.push(novaSceneIndexFromDownloadUrl(job.downloadUrl));
+      }
+      const download = readyScenes
+        .map(sceneIndex =>
+          `<button type="button" class="motion-retry-button" data-nova-click="novaPreviewScene" data-nova-arg="${novaEscape(job.id)}" data-nova-arg2="${sceneIndex}">Preview Scene ${sceneIndex + 1}</button>` +
+          `<button type="button" class="motion-retry-button" data-nova-click="novaDownloadScene" data-nova-arg="${novaEscape(job.id)}" data-nova-arg2="${sceneIndex}">Download Scene ${sceneIndex + 1}</button>`
+        )
+        .join("");
       return `<div class="motion-scene">
         <strong>${novaEscape(job.id)}</strong><br>
         Created: ${novaEscape(when)}<br>

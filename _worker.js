@@ -5150,11 +5150,15 @@ async function handleDownload(request, env) {
   // Pull model (design v1 §4.3): the clip lives in R2, not on the API
   // host. After the same auth + expiry checks, the Worker returns a
   // short-lived presigned GET URL (15-minute expiry) as a 302 redirect,
-  // so the browser downloads directly from R2. The existing frontend
-  // keeps working unchanged: fetch() follows redirects, and a plain
-  // link navigation lands on the file. The scene row's output_ref is
-  // the R2 key; the queue row's r2_key must agree with it (defence in
-  // depth — a mismatch means the record is corrupt).
+  // so the browser downloads directly from R2. NOTE (2 Dec 2026): a
+  // plain link navigation or <video> element can NOT use this route
+  // directly — neither can send the X-NOVA-JOB-TOKEN header, so both
+  // land on the 401 above. The page therefore asks for the presigned
+  // URL as JSON (?format=json, same token check) and then navigates /
+  // plays that URL; the 302 form remains for header-carrying clients
+  // (the Android app's DownloadManager path). The scene row's
+  // output_ref is the R2 key; the queue row's r2_key must agree with
+  // it (defence in depth — a mismatch means the record is corrupt).
   const queueRow = await db
     .prepare("SELECT r2_key FROM pull_queue WHERE job_id = ?")
     .bind(jobId)
@@ -5183,6 +5187,24 @@ async function handleDownload(request, env) {
       jobId,
       status: "failed",
       message: "Download is temporarily unavailable."
+    });
+  }
+  // JSON mode (2 Dec 2026 download fix): the page cannot attach the
+  // job-token header to a plain navigation or a <video> element, and
+  // a fetch() following the 302 cannot read the R2 body (the bucket
+  // has no CORS rules). So the page fetches THIS route with the
+  // header and format=json, receives the presigned URL in JSON, and
+  // then navigates (download — the presigned URL carries the
+  // attachment disposition) or plays it (preview — native Range
+  // seeking). The token + expiry checks above are identical for
+  // both representations; only the success shape differs.
+  if (url.searchParams.get("format") === "json") {
+    return respond(200, {
+      jobId,
+      scene: sceneIndex,
+      status: "ready",
+      downloadUrl,
+      expiresInSec: PULL_DOWNLOAD_URL_TTL_SEC
     });
   }
   return new Response(null, {
@@ -6379,7 +6401,11 @@ async function serveAssetWithCsp(request, env) {
     // blob: for keyframe preview thumbnails (2 Dec 2026 keyframe UX:
     // object URLs of the owner's own selected images).
     "img-src 'self' data: blob:; " +
-    "media-src 'self' blob:; " +
+    // R2 host: scene previews play the presigned R2 URL directly
+    // (2 Dec 2026 download fix) — media elements need no CORS, but
+    // an enforcing CSP would block the cross-origin media load
+    // without this source.
+    "media-src 'self' blob: https://*.r2.cloudflarestorage.com; " +
     "connect-src 'self'; " +
     "font-src 'self'; " +
     "object-src 'none'; " +
