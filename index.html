@@ -796,6 +796,74 @@
   line-height: 1.6;
 }
 
+/* Keyframe UX (2 Dec 2026): per-scene first/last frame controls,
+   pre-submit summary, and the generation stage tracker. */
+.motion-keyframe-panel {
+  margin-top: 14px;
+  padding: 12px;
+  background: #171d34;
+  border: 1px solid #343d5c;
+  border-radius: 8px;
+}
+.motion-submit-summary {
+  margin-top: 12px;
+  padding: 12px;
+  background: #12172b;
+  border: 1px solid #343d5c;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  display: none;
+}
+.motion-submit-summary[data-visible="1"] { display: block; }
+.motion-keyframes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 10px;
+}
+@media (max-width: 560px) {
+  .motion-keyframes { grid-template-columns: 1fr; }
+}
+.motion-keyframe-slot {
+  padding: 10px;
+  background: #12172b;
+  border: 1px dashed #343d5c;
+  border-radius: 8px;
+}
+.motion-keyframe-slot[data-state="staged"] { border-style: solid; border-color: #42b99a; }
+.motion-keyframe-slot[data-state="failed"] { border-style: solid; border-color: #e06b6b; }
+.motion-keyframe-slot img {
+  width: 100%;
+  max-height: 140px;
+  object-fit: cover;
+  border-radius: 6px;
+  margin-top: 6px;
+}
+.motion-keyframe-name { word-break: break-all; }
+.motion-keyframe-status { min-height: 1.4em; }
+.motion-keyframe-actions { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.motion-keyframe-actions button { min-height: 40px; padding: 6px 12px; }
+.motion-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
+  list-style: none;
+  padding: 0;
+}
+.motion-stages li {
+  padding: 3px 8px;
+  border: 1px solid #343d5c;
+  border-radius: 999px;
+  font-size: 11px;
+  opacity: 0.55;
+}
+.motion-stages li[data-state="done"] { opacity: 1; border-color: #42b99a; }
+.motion-stages li[data-state="current"] { opacity: 1; border-color: #9875ff; font-weight: 700; }
+.motion-stages li[data-state="failed"] { opacity: 1; border-color: #e06b6b; }
+.motion-retry-button { min-height: 40px; margin-top: 6px; }
+
 .motion-note {
   color: #929bb5;
   font-size: 11px;
@@ -1502,7 +1570,7 @@
             <button type="button" id="textMode" class="active" data-nova-click="setMotionMode" data-nova-arg="text">Text to Video</button>
           </div>
 
-          <p class="motion-note">Engine: LTX-Video 2B · 1024×576 · 24 fps · 5 seconds per scene. Reference images are not supported in Phase 3.</p>
+          <p class="motion-note">Engine: LTX-Video 2B · 1024×576 · 24 fps · 5 seconds per scene. After building a plan, you can attach a first-frame and last-frame keyframe image to any scene (PNG or JPEG, up to 8 MB each).</p>
 
           <div id="motionUploadArea" class="nova-hidden">
             <label class="motion-label">Upload Reference Image</label>
@@ -1560,6 +1628,14 @@
           <button class="motion-primary" id="motionPlanButton" data-nova-click="buildMotionPlan">
             Build Cinematic Scene Plan →
           </button>
+
+          <div id="motionKeyframePanel" class="motion-keyframe-panel">
+            <label class="motion-label" for="motionOwnerToken">Owner token (only needed to attach keyframe images)</label>
+            <input class="motion-input" id="motionOwnerToken" type="password" autocomplete="off" placeholder="Paste your owner token to stage keyframes" data-nova-change="novaKeyframeTokenChanged">
+            <p class="motion-note">Kept in this browser tab only (session storage) — never saved to disk, never sent anywhere except NOVA's own keyframe staging. Keyframe controls appear on each scene card in your plan below.</p>
+          </div>
+
+          <div id="motionSubmitSummary" class="motion-submit-summary" aria-live="polite"></div>
 
           <button
             id="motionGenerateButton"

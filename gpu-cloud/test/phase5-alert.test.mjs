@@ -4,24 +4,28 @@
 // case, which uses fake journalctl/systemctl binaries earlier in PATH to
 // capture the probe's --since/--until arguments (the probe's own behaviour
 // under test, not a mock of the units it inspects).
-// State files: /var/lib/nova-api/alert-dedup.json, alert-pending.json,
-// health-check-state.json — saved/restored per test at file level. These
-// tests never touch the counter file.
+// State files (TEST ISOLATION, 2 Dec 2026): alert-dedup.json,
+// alert-pending.json, health-check-state.json live in a TEMP root —
+// NOVA_STATE_DIR is set before the dispatcher import and the src
+// modules honor it only inside os.tmpdir(), so /var/lib/nova-api is
+// never touched. These tests never touch the counter file.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
+import { makeTestRoot } from './test-guard.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const DISPATCHER = path.join(REPO_ROOT, 'gpu-cloud/src/api-server/alert-dispatcher.js');
 const PROBE = path.join(REPO_ROOT, 'gpu-cloud/src/api-server/health-check.js');
 const ALERT_CHILD = path.join(import.meta.dirname, 'phase5-alert-child.mjs');
-const DEDUP_PATH = '/var/lib/nova-api/alert-dedup.json';
-const PENDING_PATH = '/var/lib/nova-api/alert-pending.json';
-const CHECKPOINT_PATH = '/var/lib/nova-api/health-check-state.json';
-const STATE_DIR = '/var/lib/nova-api';
+const STATE_DIR = makeTestRoot('phase5-alert-state-');
+process.env.NOVA_STATE_DIR = STATE_DIR;
+const DEDUP_PATH = path.join(STATE_DIR, 'alert-dedup.json');
+const PENDING_PATH = path.join(STATE_DIR, 'alert-pending.json');
+const CHECKPOINT_PATH = path.join(STATE_DIR, 'health-check-state.json');
 
 const REQ_A = '33333333-3333-4333-8333-333333333333';
 const REQ_B = '44444444-4444-4444-8444-444444444444';

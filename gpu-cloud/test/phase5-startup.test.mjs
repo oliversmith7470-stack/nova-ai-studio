@@ -4,14 +4,13 @@
 //   (aa) API-process failure handling (unit + integration parts)
 //   (x) reset ownership race (in-process interleave)
 //
-// These tests touch the REAL shared counter file
-// (/var/lib/nova-api/startup-attempts — COUNTER_PATH is a module constant,
-// there is no injection point) on this dev VM only. Every test that writes
-// it saves the previous bytes and restores them in t.after(), and tests run
-// sequentially within this file. No other test file writes the counter file,
-// so `npm test` (parallel across files) cannot race it. The installed-unit
-// tests live in phase5-installed.test.mjs and are gated behind
-// NOVA_PHASE5_INSTALLED_TESTS=1 — they must NOT run concurrently with this
+// TEST ISOLATION (2 Dec 2026): these tests run against a TEMP state
+// root. NOVA_STATE_DIR is set to a mkdtemp dir before any src import;
+// the src modules honor it only inside os.tmpdir() (novaStateDir()),
+// so the counter, lock and readiness files all live in the temp root
+// and /var/lib/nova-api is never touched. The installed-unit tests
+// live in phase5-installed.test.mjs and are destructive-gated
+// (test/test-guard.mjs) — they must NOT run concurrently with this
 // file.
 //
 // Mocks are used ONLY where §15 permits them: the counter module's pure
@@ -27,16 +26,25 @@ import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 
-import {
+import { makeTestRoot } from './test-guard.mjs';
+
+// NOVA_STATE_DIR + NOVA_STARTUP_STATE_DIR are read at import time by
+// the src modules, so both must be set BEFORE the dynamic imports
+// below. One temp root serves both (test isolation, 2 Dec 2026).
+const STATE_DIR = makeTestRoot('phase5-startup-state-');
+process.env.NOVA_STATE_DIR = STATE_DIR;
+process.env.NOVA_STARTUP_STATE_DIR = STATE_DIR;
+// In-process resets spawn the counter CLI: point it at the repo copy
+// so the reset runs against the temp root, not the /opt install.
+process.env.NOVA_COUNTER_CLI = path.join(
+  import.meta.dirname, '..', 'src/api-server/startup-counter.mjs',
+);
+
+const {
   validateCounter, prepareAttempt, reserveAttempt, releaseReservation,
   resetCounter, readCounter, encodeFsDetail, LIMIT, isValidCalendarDate,
   COUNTER_PATH,
-} from '../src/api-server/startup-counter.mjs';
-
-// NOVA_STARTUP_STATE_DIR is read at import time by startup-attempts.js, so
-// it must be set BEFORE the dynamic import below.
-const STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'phase5-startup-state-'));
-process.env.NOVA_STARTUP_STATE_DIR = STATE_DIR;
+} = await import('../src/api-server/startup-counter.mjs');
 const attempts = await import('../src/api-server/startup-attempts.js');
 const apiServer = await import('../src/api-server.js');
 // The stub Kaggle transport MUST be imported dynamically, after
@@ -47,7 +55,7 @@ const apiServer = await import('../src/api-server.js');
 // (STARTUP_STATE_DIR null) and break every (z)/(t)/(aa) readiness test.
 const { stubKaggleTransport } = await import('../src/api-server/test/support.mjs');
 
-const COUNTER_LOCK = '/var/lib/nova-api/startup-attempts.lock';
+const COUNTER_LOCK = path.join(STATE_DIR, 'startup-attempts.lock');
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const BOOT_ID = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
 
@@ -408,7 +416,7 @@ test('(w) encodeFsDetail guarding + writeCounter cleanup', (t) => {
   setCounter(null);
   fs.mkdirSync(COUNTER_PATH, { recursive: true });
   try {
-    const before = fs.readdirSync('/var/lib/nova-api').filter((f) => f.startsWith('startup-attempts.tmp.'));
+    const before = fs.readdirSync(STATE_DIR).filter((f) => f.startsWith('startup-attempts.tmp.'));
     assert.equal(before.length, 0);
     const r = prepareAttempt(); // read fails (EISDIR) -> code 5; use a write path instead:
     assert.equal(r.code, 5);
@@ -418,7 +426,7 @@ test('(w) encodeFsDetail guarding + writeCounter cleanup', (t) => {
     // reserveAttempt on a live counter whose file becomes a directory mid-call
     // is not possible synchronously. Instead assert the tmp-cleanup invariant
     // directly: no tmp files exist after any failed operation above.)
-    const after = fs.readdirSync('/var/lib/nova-api').filter((f) => f.startsWith('startup-attempts.tmp.'));
+    const after = fs.readdirSync(STATE_DIR).filter((f) => f.startsWith('startup-attempts.tmp.'));
     assert.equal(after.length, 0);
   } finally { fs.rmdirSync(COUNTER_PATH); }
   // CLI one-line output with a multi-line-capable failure: counter as a directory -> exactly one RESULT line.
@@ -1678,7 +1686,7 @@ async function runXChild(t, { mutate = null } = {}) {
   const output = [];
   const child = (await import('node:child_process')).spawn(process.execPath,
     [path.join(REPO_ROOT, 'gpu-cloud/test/phase5-x-child.mjs'), dataDir],
-    { env: { ...process.env, NOVA_STARTUP_STATE_DIR: childState }, stdio: ['ignore', 'pipe', 'pipe'] });
+    { env: { ...process.env, NOVA_STARTUP_STATE_DIR: childState, NOVA_COUNTER_CLI: path.join(REPO_ROOT, 'gpu-cloud/src/api-server/startup-counter.mjs') }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', (d) => output.push(d.toString()));
   child.stderr.on('data', (d) => output.push(d.toString()));
   t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } });

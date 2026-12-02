@@ -7,12 +7,16 @@
 // module fails the process at import time (correction (l)).
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { readCounter, LIMIT, isValidCalendarDate, UUID_RE, encodeFsDetail } from './startup-counter.mjs';
+import { readCounter, LIMIT, isValidCalendarDate, UUID_RE, encodeFsDetail, novaStateDir } from './startup-counter.mjs';
 
 export const STARTUP_STATE_DIR = process.env.NOVA_STARTUP_STATE_DIR || null;
 export const STARTUP_RETRY_LIMIT_EXIT = 42; // new constant (not in constants.js)
-const LOCK_PATH = '/var/lib/nova-api/startup-attempts.lock';
-const COUNTER_CLI = '/opt/nova-ai-studio/bin/startup-counter.mjs'; // install.sh path
+const LOCK_PATH = `${novaStateDir()}/startup-attempts.lock`;
+// install.sh path; NOVA_COUNTER_CLI overrides it for tests only
+// (2 Dec 2026 test isolation: the x-child tests reset through the
+// repo CLI against the temp state root; production units never set
+// this variable).
+const COUNTER_CLI = process.env.NOVA_COUNTER_CLI || '/opt/nova-ai-studio/bin/startup-counter.mjs';
 
 // Logs one canonical event line (§10): the message IS the key=value line, so the
 // journal carries it verbatim. `detail` is sanitised (whitespace -> '-', max 120 chars)

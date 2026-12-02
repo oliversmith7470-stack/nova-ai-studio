@@ -90,7 +90,23 @@ import https from 'node:https';
 import { flockExNb, flockUn } from './flock-binding.mjs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+
+// Test-isolation state-dir override (2 Dec 2026): NOVA_STATE_DIR is
+// honored ONLY when it resolves inside the OS temp directory, so a
+// test run can redirect state writes to a temp root while production
+// (env unset, or set to anything outside tmp) keeps the real path.
+// Same guard as startup-counter.mjs novaStateDir().
+function novaStateDir() {
+  const override = process.env.NOVA_STATE_DIR;
+  if (override) {
+    const resolved = resolve(override);
+    const tmp = resolve(tmpdir());
+    if (resolved === tmp || resolved.startsWith(tmp + sep)) return resolved;
+  }
+  return '/var/lib/nova-api';
+}
 import { isValidCalendarDate, encodeFsDetail } from './startup-counter.mjs';
 
 export const ALERT_EVENTS = [
@@ -160,8 +176,8 @@ export const EVENT_REGISTRY = [...ALERT_EVENTS, ...JOURNAL_ONLY_EVENTS];
 // expression validates reservation, generation, and requestId in both modules
 // that check a UUID (this module and startup-counter.mjs).
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-export const DEDUP_PATH = '/var/lib/nova-api/alert-dedup.json';
-export const PENDING_PATH = '/var/lib/nova-api/alert-pending.json';
+export const DEDUP_PATH = `${novaStateDir()}/alert-dedup.json`;
+export const PENDING_PATH = `${novaStateDir()}/alert-pending.json`;
 export const PENDING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const ALERT_RECIPIENT = 'omoyenishina2000@gmail.com'; // owner decision 27 Nov 2026 (OQ-1 destination): alerts go to the owner's Gmail, not the business address
 

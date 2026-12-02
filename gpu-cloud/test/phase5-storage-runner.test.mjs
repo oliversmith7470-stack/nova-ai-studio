@@ -22,13 +22,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 
+import { makeTestRoot } from './test-guard.mjs';
+
+// TEST ISOLATION (2 Dec 2026): NOVA_STATE_DIR points at a temp root
+// before the counter import, so COUNTER_PATH (used by the readiness
+// test below) is a temp file — /var/lib/nova-api is never touched.
+const STATE_DIR = makeTestRoot('phase5-runner-state-');
+process.env.NOVA_STATE_DIR = STATE_DIR;
+
 import { createStorage, indexKey } from '../src/storage/index.js';
 import {
   runPassLocked, runCatchUp, runDaemon, SWEEP_LOCK_TIMEOUT_MS, HOURLY_INTERVAL_MS,
 } from '../src/storage-runner.js';
 import { isRunnerHeartbeatHealthy, RUNNER_HEARTBEAT_MAX_AGE_MS } from '../src/api-server/runner-heartbeat.js';
 import { flockExNb, flockUn } from '../src/api-server/flock-binding.mjs';
-import { COUNTER_PATH } from '../src/api-server/startup-counter.mjs';
+const { COUNTER_PATH } = await import('../src/api-server/startup-counter.mjs');
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const RUNNER = path.join(REPO_ROOT, 'gpu-cloud/src/storage-runner.js');
@@ -316,8 +324,9 @@ test('runner: CLI --catch-up exits 0 on success, 1 on a fault, and the API refus
   // ...and the API's verifyStartupReadiness rejects the failed record
   // (readiness-status-not-ok), so the API never listens on an
   // unreconciled store. verifyStartupReadiness reads the counter file
-  // (the shared /var/lib/nova-api path) and the state dir at import
-  // time, so the test sets both up and restores them afterwards.
+  // (COUNTER_PATH — the temp-root path under NOVA_STATE_DIR, see the
+  // test-isolation note at the top of this file) and the state dir at
+  // import time, so the test sets both up and restores them afterwards.
   const GEN_A = '11111111-1111-4111-8111-111111111111';
   let counterBefore = null;
   try { counterBefore = fs.readFileSync(COUNTER_PATH); } catch { counterBefore = null; }

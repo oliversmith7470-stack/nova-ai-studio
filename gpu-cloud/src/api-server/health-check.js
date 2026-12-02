@@ -21,12 +21,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
 import { parseEventLine, dispatchAlert, retryPending, updatePendingState, writeStateFileAtomic, pendingKey, validateCheckpointState, isSamePendingEntry, JOURNAL_ONLY_EVENTS, ALERT_EVENTS } from './alert-dispatcher.js';
 import { checkRunnerHeartbeat } from './runner-heartbeat.js';
-import { encodeFsDetail } from './startup-counter.mjs'; // shared guarded error-detail encoder (Rev 4.8, chunk-15 review) — every diagnostic below that interpolates an error message goes through it, so a throwing message getter can never defeat a diagnostic emission
+import { encodeFsDetail, novaStateDir } from './startup-counter.mjs'; // shared guarded error-detail encoder (Rev 4.8, chunk-15 review) — every diagnostic below that interpolates an error message goes through it, so a throwing message getter can never defeat a diagnostic emission
 
-const STATE_PATH = '/var/lib/nova-api/health-check-state.json';
+const STATE_PATH = `${novaStateDir()}/health-check-state.json`;
 // Runner heartbeat path (Rev 4.9, F-6a): overridable for tests via env;
 // the production path is the shared /var/lib/nova-api root.
-const RUNNER_HEALTH_PATH = process.env.NOVA_RUNNER_HEALTH_PATH ?? '/var/lib/nova-api/runner-health.json';
+const RUNNER_HEALTH_PATH = process.env.NOVA_RUNNER_HEALTH_PATH ?? `${novaStateDir()}/runner-health.json`;
 const SCAN_OVERLAP_MS = 60_000; // Consecutive scans overlap by 60 s: the next query starts 60 s before the persisted checkpoint (lastScan = scanUntil), so a late-visible journal entry timestamped within the 60 s overlap is still inside the next interval (F5-30).
 const UNITS = ['nova-api-server.service', 'nova-startup-id.service', 'nova-storage-recovery.service', 'nova-startup-retry.service'];
 

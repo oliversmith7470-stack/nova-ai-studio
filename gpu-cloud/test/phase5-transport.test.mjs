@@ -13,6 +13,14 @@ import net from 'node:net';
 import tls from 'node:tls';
 import http from 'node:http';
 import { spawnSync, spawn } from 'node:child_process';
+import { makeTestRoot } from './test-guard.mjs';
+
+// TEST ISOLATION (2 Dec 2026): child processes inherit process.env,
+// so NOVA_STATE_DIR redirects every dispatcher state write in this
+// file (incl. the (ac) dedup file) to a temp root; /var/lib/nova-api
+// is never touched.
+const STATE_DIR = makeTestRoot('phase5-transport-state-');
+process.env.NOVA_STATE_DIR = STATE_DIR;
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const DISPATCHER = path.join(REPO_ROOT, 'gpu-cloud/src/api-server/alert-dispatcher.js');
@@ -451,16 +459,16 @@ console.log(JSON.stringify(await smtpTransport({ to: 'omoyenishina2000@gmail.com
 
 test('(ac) dispatchAlert with NO explicit transport uses the SMTP service when configured', async (t) => {
   // Save/restore the shared dedup state file around the child run.
-  const DEDUP = '/var/lib/nova-api/alert-dedup.json';
+  const DEDUP = path.join(STATE_DIR, 'alert-dedup.json');
   let saved = null;
   try { saved = fs.readFileSync(DEDUP); } catch { saved = null; }
   t.after(() => {
     if (saved === null) fs.rmSync(DEDUP, { force: true });
     else fs.writeFileSync(DEDUP, saved);
-    for (const f of fs.readdirSync('/var/lib/nova-api')) {
-      if (/^alert-dedup\.json\.(corrupt|recovered)-/.test(f) || /^alert-dedup\.json\.tmp\./.test(f)) fs.rmSync(path.join('/var/lib/nova-api', f), { force: true });
+    for (const f of fs.readdirSync(STATE_DIR)) {
+      if (/^alert-dedup\.json\.(corrupt|recovered)-/.test(f) || /^alert-dedup\.json\.tmp\./.test(f)) fs.rmSync(path.join(STATE_DIR, f), { force: true });
     }
-    for (const f of ['alert-dedup.json.lock']) fs.rmSync(path.join('/var/lib/nova-api', f), { force: true });
+    for (const f of ['alert-dedup.json.lock']) fs.rmSync(path.join(STATE_DIR, f), { force: true });
   });
   const { key, cert } = testCert();
   const srv = await startFakeSmtp({ tlsOptions: { key: fs.readFileSync(key), cert: fs.readFileSync(cert) } });
@@ -701,17 +709,16 @@ console.log(JSON.stringify(await gmailTransport({ to: 'a@b.c', subject: 's', bod
 
 test('(ad) dispatchAlert with NO explicit transport uses the Gmail API when configured', async (t) => {
   // Save/restore the shared dedup state file around the child run.
-  fs.mkdirSync('/var/lib/nova-api', { recursive: true });
-  const DEDUP = '/var/lib/nova-api/alert-dedup.json';
+  const DEDUP = path.join(STATE_DIR, 'alert-dedup.json');
   let saved = null;
   try { saved = fs.readFileSync(DEDUP); } catch { saved = null; }
   t.after(() => {
     if (saved === null) fs.rmSync(DEDUP, { force: true });
     else fs.writeFileSync(DEDUP, saved);
-    for (const f of fs.readdirSync('/var/lib/nova-api')) {
-      if (/^alert-dedup\.json\.(corrupt|recovered)-/.test(f) || /^alert-dedup\.json\.tmp\./.test(f)) fs.rmSync(path.join('/var/lib/nova-api', f), { force: true });
+    for (const f of fs.readdirSync(STATE_DIR)) {
+      if (/^alert-dedup\.json\.(corrupt|recovered)-/.test(f) || /^alert-dedup\.json\.tmp\./.test(f)) fs.rmSync(path.join(STATE_DIR, f), { force: true });
     }
-    for (const f of ['alert-dedup.json.lock']) fs.rmSync(path.join('/var/lib/nova-api', f), { force: true });
+    for (const f of ['alert-dedup.json.lock']) fs.rmSync(path.join(STATE_DIR, f), { force: true });
   });
   const srv = await startFakeGmail();
   t.after(() => srv.close());

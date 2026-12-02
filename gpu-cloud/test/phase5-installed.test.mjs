@@ -2,10 +2,14 @@
 // (n), (o), (p), (q), (l), (ac), (s), (r), (z), (t) against the installed
 // units in /etc/systemd/system + /opt/nova-ai-studio.
 //
-// GATED: every test skips unless NOVA_PHASE5_INSTALLED_TESTS=1. ONE file,
-// sequential (all tests share the units/counter) — NEVER run concurrently
-// with any other phase5 test file. Run alone:
-//   NOVA_PHASE5_INSTALLED_TESTS=1 node --test test/phase5-installed.test.mjs
+// GATED (DESTRUCTIVE — 2 Dec 2026 test-isolation fix): every test skips
+// unless BOTH NOVA_PHASE5_INSTALLED_TESTS=1 and
+// NOVA_RUN_DESTRUCTIVE_TESTS=true (see test/test-guard.mjs). These tests
+// stop/start the installed units and write real fault markers in
+// /var/lib/nova-api — never run them from a default test command.
+// ONE file, sequential (all tests share the units/counter) — NEVER run
+// concurrently with any other phase5 test file. Run alone:
+//   npm run test:destructive
 //
 // SCOPE NOTE (Rev 4.9 — defect #4 FIXED): the production executor
 // registration factory is implemented, so the API now listens via its
@@ -37,7 +41,9 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
-const ENABLED = process.env.NOVA_PHASE5_INSTALLED_TESTS === '1';
+import { destructiveEnabled } from './test-guard.mjs';
+
+const ENABLED = destructiveEnabled();
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const STATE_DIR = '/var/lib/nova-api';
 const COUNTER_PATH = `${STATE_DIR}/startup-attempts`;

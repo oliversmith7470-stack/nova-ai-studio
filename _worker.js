@@ -2923,6 +2923,52 @@ function publicProductionActivated(env) {
   return env.NOVA_PUBLIC_PRODUCTION_ACTIVATED === "true";
 }
 
+// Feature-flag registry (2 Dec 2026, ChatGPT review Q3): every flag
+// the Worker reads, with owner, default and review point. Flags are
+// read exactly as "true" (fail-closed); experimental flags must not
+// silently become permanent — each carries a review note.
+//   NOVA_PERSONAL_PRODUCTION_ACTIVATED  owner: Shina  default: off
+//     Activated 1 Dec 2026 (permanent, owner decision). Review: none
+//     scheduled; deactivation is an owner action only.
+//   NOVA_PUBLIC_PRODUCTION_ACTIVATED    owner: Shina  default: off
+//     Public capacity gate. Must stay off until the owner approves
+//     public opening after abuse/quota review.
+//   NOVA_AGNES_ENABLED                  owner: Shina  default: off
+//     Agnes provider master switch (images only in production use).
+//   NOVA_API_MODE                       owner: Shina  default: (unset)
+//     "controlled-test" enables the controlled-test gate paths.
+//   NOVA_JOB_RECORD_RETENTION_ENABLED   owner: Shina  default: off
+//     Job-record retention sweep (NOVA_JOB_RECORD_RETENTION_DAYS).
+const NOVA_FEATURE_FLAGS = [
+  "NOVA_PERSONAL_PRODUCTION_ACTIVATED",
+  "NOVA_PUBLIC_PRODUCTION_ACTIVATED",
+  "NOVA_AGNES_ENABLED",
+  "NOVA_API_MODE",
+  "NOVA_JOB_RECORD_RETENTION_ENABLED"
+];
+
+// Worker configuration validation (2 Dec 2026): the API surface
+// fails closed with an explicit config error when a required
+// binding is absent, instead of an opaque handler exception.
+// Returns a Response when misconfigured, else null.
+function workerConfigError(request, env) {
+  const db = env && env.NOVA_DB;
+  if (!db || typeof db.prepare !== "function") {
+    return new Response(
+      JSON.stringify({
+        status: "failed",
+        error: "config",
+        message: "NOVA is not configured: the database binding is missing."
+      }),
+      {
+        status: 500,
+        headers: corsHeaders(request, "Content-Type", "GET, POST, OPTIONS")
+      }
+    );
+  }
+  return null;
+}
+
 // Licence mirror (design v1 §7.2): true when a determination for the
 // pinned checkpoint is mirrored in D1. The mirror is a fail-fast copy
 // only; the authoritative record is the VM-side file, checked by the
@@ -4062,7 +4108,20 @@ async function verifyStagedKeyframes(db, normalized, ownerTokenId) {
     .all();
   const found = new Set(((res && res.results) || []).map((r) => r.sha256));
   const missing = list.filter((d) => !found.has(d));
-  return missing.length === 0 ? { ok: true } : { ok: false, missing };
+  if (missing.length === 0) return { ok: true };
+  // Name the first scene/role whose digest is missing (2 Dec 2026
+  // keyframe UX): the owner submitted these digests, so naming their
+  // own scene leaks nothing and makes the refusal actionable.
+  for (const scene of normalized.scenes) {
+    if (!scene.keyframes) continue;
+    if (missing.includes(scene.keyframes.first)) {
+      return { ok: false, missing, sceneIndex: scene.index, role: "first" };
+    }
+    if (scene.keyframes.last && missing.includes(scene.keyframes.last)) {
+      return { ok: false, missing, sceneIndex: scene.index, role: "last" };
+    }
+  }
+  return { ok: false, missing };
 }
 
 // ------------------------------------------------- POST /api/generate
@@ -4251,11 +4310,14 @@ async function handleGenerate(request, env) {
   // lookup — the gate never leaks which digests exist.
   const kfCheck = await verifyStagedKeyframes(db, normalized, verifiedOwnerTokenId);
   if (!kfCheck.ok) {
+    const where = Number.isInteger(kfCheck.sceneIndex)
+      ? "Scene " + (kfCheck.sceneIndex + 1) + " " + (kfCheck.role === "last" ? "last-frame" : "first-frame") + " keyframe has not been staged. "
+      : "A referenced keyframe has not been staged. ";
     return respond(400, {
       jobId,
       status: "failed",
       error: "keyframe-not-found",
-      message: "A referenced keyframe has not been staged. Stage it via POST /api/keyframe first."
+      message: where + "Stage it via POST /api/keyframe first."
     });
   }
   const needsPermit = !personalProductionActivated(env);
@@ -4607,7 +4669,17 @@ async function handleRetry(request, env) {
     });
   }
 
-  const gate = controlledTestGate(request, env);
+  // Production-mode bypass (2 Dec 2026 keyframe-UX fix): retry is
+  // job-token authenticated and only personal jobs can exist in
+  // production mode, so it follows the same rule as /api/generate
+  // and /api/keyframe — the controlled-test gate applies only in
+  // controlled-test mode. Before this fix every production retry
+  // 503'd at the gate and the Retry action could never work. The
+  // job-token, licence-mirror and capacity checks below still gate
+  // every retry.
+  const gate = phase3ApiMode(env) === "production"
+    ? null
+    : controlledTestGate(request, env);
   if (gate) {
     return respond(gate.status, { jobId, status: "failed", ...gate.body });
   }
@@ -6304,7 +6376,9 @@ async function serveAssetWithCsp(request, env) {
     "default-src 'self'; " +
     "script-src 'nonce-" + nonce + "' 'strict-dynamic'; " +
     "style-src 'nonce-" + nonce + "'; " +
-    "img-src 'self' data:; " +
+    // blob: for keyframe preview thumbnails (2 Dec 2026 keyframe UX:
+    // object URLs of the owner's own selected images).
+    "img-src 'self' data: blob:; " +
     "media-src 'self' blob:; " +
     "connect-src 'self'; " +
     "font-src 'self'; " +
@@ -7220,6 +7294,14 @@ async function handleR2Check(request, env) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    // Config validation (2 Dec 2026): API/internal routes fail
+    // closed with an explicit config error when the database
+    // binding is missing; static assets still serve.
+    if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/internal/")) {
+      const configError = workerConfigError(request, env);
+      if (configError) return configError;
+    }
 
     if (url.pathname === "/api/gemini") {
       return handleGemini(request, env);

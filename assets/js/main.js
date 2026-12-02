@@ -515,6 +515,15 @@ updateMotionGenerateStatus(
   "idle"
 );
 
+  // A rebuilt plan starts with no keyframes: scene indices may have
+  // changed, and a keyframe must never silently move to another scene.
+  Object.values(novaSceneKeyframes).forEach((entry) => {
+    ["first", "last"].forEach((role) => {
+      if (entry[role] && entry[role].previewUrl) URL.revokeObjectURL(entry[role].previewUrl);
+    });
+  });
+  novaSceneKeyframes = {};
+
   const sceneHTML = scenes.map((scene, index) => `
     <div class="motion-scene">
       <h3>SCENE ${index + 1}: ${novaEscape(scene.title)}</h3>
@@ -525,6 +534,7 @@ updateMotionGenerateStatus(
       <p><strong>Subject movement:</strong> ${novaEscape(scene.motion)}</p>
       <p><strong>Generation prompt:</strong></p>
       <p>${novaEscape(scene.prompt)}</p>
+      ${novaSceneKeyframesHtml(index)}
     </div>
   `).join("");
 
@@ -575,6 +585,10 @@ updateMotionGenerateStatus(
   // Stage 3.5B: render the per-scene state controls for
   // the new plan.
   novaRenderSceneStateControls();
+
+  // Keyframe UX (2 Dec 2026): refresh the pre-submit summary for
+  // the new plan (keyframe slots were reset above).
+  novaUpdateSubmitSummary();
 }
 
 
@@ -613,6 +627,333 @@ function updateMotionGenerateStatus(message, state = "idle") {
   if (generateStatus) {
     generateStatus.textContent = message;
     generateStatus.dataset.state = state;
+  }
+}
+
+/* =========================================
+   NOVA KEYFRAME UX — 2 Dec 2026 (ChatGPT
+   review TONIGHT item 7). Per-scene first/
+   last keyframe controls over the existing
+   POST /api/keyframe + /api/generate
+   contracts. The Worker stays authoritative:
+   this code only stages images, references
+   them by the returned SHA-256 digest, and
+   validates before submit for usability.
+========================================= */
+
+const NOVA_KEYFRAME_MAX_BYTES = 8 * 1024 * 1024; // mirrors Worker KEYFRAME_MAX_BYTES
+const NOVA_KEYFRAME_TOKEN_KEY = "nova-owner-token-session";
+
+// sceneIndex -> { first?: slot, last?: slot }
+// slot: { file, name, size, sha256|null, previewUrl, state, message }
+let novaSceneKeyframes = {};
+
+function novaKeyframeToken() {
+  const input = document.getElementById("motionOwnerToken");
+  const typed = input ? input.value.trim() : "";
+  if (typed) return typed;
+  try {
+    return sessionStorage.getItem(NOVA_KEYFRAME_TOKEN_KEY) || "";
+  } catch (error) {
+    return "";
+  }
+}
+
+function novaKeyframeTokenChanged() {
+  const input = document.getElementById("motionOwnerToken");
+  const token = input ? input.value.trim() : "";
+  try {
+    if (token) sessionStorage.setItem(NOVA_KEYFRAME_TOKEN_KEY, token);
+    else sessionStorage.removeItem(NOVA_KEYFRAME_TOKEN_KEY);
+  } catch (error) {
+    // Session storage unavailable: the typed value still works.
+  }
+  // Stage anything selected while no token was present.
+  novaStagePendingKeyframes().then(() => novaUpdateSubmitSummary());
+}
+
+function novaKeyframeSlot(sceneIndex, role) {
+  const entry = novaSceneKeyframes[sceneIndex];
+  return entry ? entry[role] || null : null;
+}
+
+function novaKeyframeSlotHtml(sceneIndex, role) {
+  const slot = novaKeyframeSlot(sceneIndex, role);
+  const label = role === "first" ? "First frame" : "Last frame";
+  const hint = role === "first"
+    ? "Starting composition for this scene"
+    : "Intended ending composition for this scene";
+  const state = slot ? slot.state : "empty";
+  const status = slot
+    ? slot.message
+    : "No image attached. PNG or JPEG, up to 8 MB.";
+  const preview = slot && slot.previewUrl
+    ? `<img src="${slot.previewUrl}" alt="Scene ${sceneIndex + 1} ${label.toLowerCase()} preview">`
+    : "";
+  const name = slot
+    ? `<p class="motion-keyframe-name"><strong>${novaEscape(slot.name)}</strong> (${Math.round(slot.size / 1024)} KB)</p>`
+    : "";
+  const actions = slot
+    ? `<button type="button" data-nova-click="novaRemoveKeyframe" data-nova-index="${sceneIndex}" data-nova-arg="${role}">Remove</button>` +
+      (slot.state === "failed"
+        ? `<button type="button" data-nova-click="novaRetryKeyframeStage" data-nova-index="${sceneIndex}" data-nova-arg="${role}">Retry staging</button>`
+        : "")
+    : "";
+  return `<div class="motion-keyframe-slot" data-state="${state}" id="kfSlot_${sceneIndex}_${role}">
+    <label class="motion-label" for="kfFile_${sceneIndex}_${role}">Scene ${sceneIndex + 1} — ${label}</label>
+    <p class="motion-note">${hint}</p>
+    <input class="motion-upload" id="kfFile_${sceneIndex}_${role}" type="file" accept="image/png,image/jpeg" data-nova-change="novaKeyframeFileChanged" data-nova-index="${sceneIndex}" data-nova-arg="${role}">
+    ${preview}${name}
+    <p class="motion-keyframe-status" aria-live="polite">${novaEscape(status)}</p>
+    <div class="motion-keyframe-actions">${actions}</div>
+  </div>`;
+}
+
+function novaSceneKeyframesHtml(sceneIndex) {
+  return `<div class="motion-keyframes">${novaKeyframeSlotHtml(sceneIndex, "first")}${novaKeyframeSlotHtml(sceneIndex, "last")}</div>`;
+}
+
+function novaRenderKeyframeSlot(sceneIndex, role) {
+  const el = document.getElementById(`kfSlot_${sceneIndex}_${role}`);
+  if (el) el.outerHTML = novaKeyframeSlotHtml(sceneIndex, role);
+}
+
+async function novaKeyframeFileChanged(sceneIndex, role) {
+  const input = document.getElementById(`kfFile_${sceneIndex}_${role}`);
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  if (!novaSceneKeyframes[sceneIndex]) novaSceneKeyframes[sceneIndex] = {};
+  const previous = novaSceneKeyframes[sceneIndex][role];
+  if (previous && previous.previewUrl) URL.revokeObjectURL(previous.previewUrl);
+  const slot = {
+    file,
+    name: file.name,
+    size: file.size,
+    sha256: null,
+    previewUrl: URL.createObjectURL(file),
+    state: "selected",
+    message: "Selected. Staging…"
+  };
+  novaSceneKeyframes[sceneIndex][role] = slot;
+  novaRenderKeyframeSlot(sceneIndex, role);
+  const problem = novaValidateKeyframeFile(file);
+  if (problem) {
+    slot.state = "failed";
+    slot.message = problem;
+    novaRenderKeyframeSlot(sceneIndex, role);
+    novaUpdateSubmitSummary();
+    return;
+  }
+  await novaStageKeyframe(sceneIndex, role);
+  novaUpdateSubmitSummary();
+}
+
+function novaValidateKeyframeFile(file) {
+  if (file.type !== "image/png" && file.type !== "image/jpeg") {
+    return "This file is not a PNG or JPEG image. Choose a PNG or JPEG keyframe.";
+  }
+  if (file.size > NOVA_KEYFRAME_MAX_BYTES) {
+    return "This image is larger than 8 MB. Choose a smaller PNG or JPEG.";
+  }
+  if (file.size < 16) {
+    return "This file is too small to be a valid image.";
+  }
+  return null;
+}
+
+async function novaStageKeyframe(sceneIndex, role) {
+  const slot = novaKeyframeSlot(sceneIndex, role);
+  if (!slot || slot.sha256) return slot ? slot.sha256 : null;
+  const token = novaKeyframeToken();
+  if (!token) {
+    slot.state = "selected";
+    slot.message = "Selected. Enter your owner token above to stage this keyframe.";
+    novaRenderKeyframeSlot(sceneIndex, role);
+    return null;
+  }
+  slot.state = "staging";
+  slot.message = "Staging keyframe…";
+  novaRenderKeyframeSlot(sceneIndex, role);
+  try {
+    const response = await fetch("/api/keyframe", {
+      method: "POST",
+      headers: {
+        "Content-Type": slot.file.type,
+        "X-NOVA-OWNER-TOKEN": token
+      },
+      body: slot.file
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !/^[0-9a-f]{64}$/.test(result.sha256 || "")) {
+      slot.state = "failed";
+      slot.message = response.status === 401
+        ? "Staging refused: the owner token was not accepted. Check the token and retry."
+        : "Staging failed: " + (result.message || "the server did not accept this image.") + " You can retry or choose another image.";
+      novaRenderKeyframeSlot(sceneIndex, role);
+      return null;
+    }
+    slot.sha256 = result.sha256;
+    slot.state = "staged";
+    slot.message = "Staged and ready. This image will condition Scene " + (sceneIndex + 1) + ".";
+    novaRenderKeyframeSlot(sceneIndex, role);
+    return slot.sha256;
+  } catch (error) {
+    slot.state = "failed";
+    slot.message = "Staging failed: network error. Check your connection and retry.";
+    novaRenderKeyframeSlot(sceneIndex, role);
+    return null;
+  }
+}
+
+async function novaStagePendingKeyframes() {
+  const jobs = [];
+  Object.keys(novaSceneKeyframes).forEach((key) => {
+    const sceneIndex = Number(key);
+    ["first", "last"].forEach((role) => {
+      const slot = novaKeyframeSlot(sceneIndex, role);
+      if (slot && !slot.sha256 && slot.state !== "failed") {
+        jobs.push(novaStageKeyframe(sceneIndex, role));
+      }
+    });
+  });
+  await Promise.all(jobs);
+}
+
+function novaRetryKeyframeStage(sceneIndex, role) {
+  const slot = novaKeyframeSlot(sceneIndex, role);
+  if (slot) slot.state = "selected";
+  novaStageKeyframe(sceneIndex, role).then(() => novaUpdateSubmitSummary());
+}
+
+function novaRemoveKeyframe(sceneIndex, role) {
+  const slot = novaKeyframeSlot(sceneIndex, role);
+  if (slot && slot.previewUrl) URL.revokeObjectURL(slot.previewUrl);
+  if (novaSceneKeyframes[sceneIndex]) {
+    delete novaSceneKeyframes[sceneIndex][role];
+    if (!novaSceneKeyframes[sceneIndex].first && !novaSceneKeyframes[sceneIndex].last) {
+      delete novaSceneKeyframes[sceneIndex];
+    }
+  }
+  novaRenderKeyframeSlot(sceneIndex, role);
+  novaUpdateSubmitSummary();
+}
+
+// Builds the per-scene keyframes member for /api/generate from the
+// CURRENT slot state only — a removed keyframe is never referenced.
+// Returns { ok: true, byScene: {index: {first, last?}} } or
+// { ok: false, message } naming the scene that needs attention.
+async function novaPrepareKeyframesForSubmit(sceneCount) {
+  await novaStagePendingKeyframes();
+  const byScene = {};
+  for (let i = 0; i < sceneCount; i++) {
+    const first = novaKeyframeSlot(i, "first");
+    const last = novaKeyframeSlot(i, "last");
+    for (const [role, slot] of [["first", first], ["last", last]]) {
+      if (!slot) continue;
+      if (!slot.sha256) {
+        return {
+          ok: false,
+          message: "Scene " + (i + 1) + " " + (role === "first" ? "first-frame" : "last-frame") +
+            " keyframe is not staged yet (" + slot.message + ") Fix it or remove the keyframe, then generate again."
+        };
+      }
+    }
+    if (first) {
+      byScene[i] = { first: first.sha256 };
+      if (last) byScene[i].last = last.sha256;
+    } else if (last) {
+      return {
+        ok: false,
+        message: "Scene " + (i + 1) + " has a last-frame keyframe but no first-frame keyframe. Add a first frame or remove the last frame."
+      };
+    }
+  }
+  return { ok: true, byScene };
+}
+
+function novaUpdateSubmitSummary() {
+  const el = document.getElementById("motionSubmitSummary");
+  if (!el) return;
+  if (!novaMotionPlan || !novaMotionPlan.scenes.length) {
+    el.dataset.visible = "0";
+    el.innerHTML = "";
+    return;
+  }
+  const scenes = novaMotionPlan.scenes;
+  const lines = scenes.map((scene, i) => {
+    const first = novaKeyframeSlot(i, "first");
+    const last = novaKeyframeSlot(i, "last");
+    const parts = [];
+    if (first) parts.push("first frame: " + first.name + (first.sha256 ? " (staged)" : " (not staged)"));
+    if (last) parts.push("last frame: " + last.name + (last.sha256 ? " (staged)" : " (not staged)"));
+    return `<li>Scene ${i + 1}: ${parts.length ? novaEscape(parts.join(" · ")) : "no keyframes"}</li>`;
+  }).join("");
+  el.dataset.visible = "1";
+  el.innerHTML = `<strong>Ready to generate</strong>
+    <p>${scenes.length} scene${scenes.length === 1 ? "" : "s"} · LTX-Video 2B · 121 frames · 1024×576 · 24 fps per scene</p>
+    <ul>${lines}</ul>
+    <p class="motion-note">Output is generated at 1024×576 (576p), not native 1080p.</p>`;
+}
+
+/* Generation stage tracker (2 Dec 2026): maps the real /api/status
+   fields (job status, per-scene status, queue state) onto pipeline
+   stages. Nothing is fabricated: a stage shows "current" only while
+   the server reports the matching state. */
+const NOVA_PIPELINE_STAGES = ["Queued", "Preparing", "Generating", "Publishing", "Succeeded"];
+
+function novaJobStageIndex(job) {
+  const scenes = Array.isArray(job.scenes) ? job.scenes : [];
+  const queueState = job.queue && job.queue.state;
+  if (job.status === "completed" || job.status === "succeeded") return 4;
+  if (scenes.some((s) => s.status === "succeeded")) return 3;
+  if (job.status === "running" || scenes.some((s) => s.status === "running")) return 2;
+  if (queueState === "dispatched" || scenes.some((s) => s.status === "dispatched")) return 1;
+  return 0;
+}
+
+function novaJobStagesHtml(job) {
+  const failed = job.status === "failed" ||
+    (Array.isArray(job.scenes) && job.scenes.some((s) => s.status === "failed" || s.status === "timed-out"));
+  const current = novaJobStageIndex(job);
+  const items = NOVA_PIPELINE_STAGES.map((stage, i) => {
+    let state = "pending";
+    if (failed && i === current) state = "failed";
+    else if (i < current || job.status === "completed" || job.status === "succeeded") state = "done";
+    else if (i === current) state = "current";
+    return `<li data-state="${state}">${stage}</li>`;
+  }).join("");
+  const queueNote = job.queue && job.queue.state === "queued" && job.queue.queue_position
+    ? `<p class="motion-note">Queue position: ${novaEscape(String(job.queue.queue_position))}</p>`
+    : "";
+  return `<ul class="motion-stages">${items}</ul>${queueNote}`;
+}
+
+async function novaRetryScene(jobId, sceneIndexArg) {
+  const sceneIndex = Number(sceneIndexArg);
+  const job = novaGetJob(jobId);
+  if (!job || !job.accessToken || !Number.isInteger(sceneIndex)) return;
+  try {
+    const response = await fetch("/api/retry", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-NOVA-JOB-TOKEN": job.accessToken
+      },
+      body: JSON.stringify({ jobId, sceneIndex })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      updateMotionStatus(
+        "Retry was not accepted: " + (result.message || "the server refused the retry."),
+        "failed"
+      );
+      return;
+    }
+    novaUpdateJob(jobId, { error: null });
+    updateMotionStatus("Scene " + (sceneIndex + 1) + " retry queued. Checking progress…", "queued");
+    novaScheduleJobRefresh(jobId);
+  } catch (error) {
+    updateMotionStatus("Retry failed: network error. Please try again.", "failed");
   }
 }
 
@@ -776,8 +1117,32 @@ async function generateMotionVideo() {
     // when the description itself is within it; such a plan is
     // refused here, up front, with the scene named (the server
     // would refuse it with 400 all the same).
+    // Keyframe UX (2 Dec 2026): pre-submit validation + staging.
+    // The Worker remains authoritative; these checks exist so the
+    // owner sees the exact problem (scene named) before submitting.
+    if (
+      !Array.isArray(job.productionPlan.scenes) ||
+      job.productionPlan.scenes.length < 1 ||
+      job.productionPlan.scenes.length > 20
+    ) {
+      httpStatus = 400;
+      throw new Error("A production plan must contain between 1 and 20 scenes.");
+    }
+    const preparedKeyframes = await novaPrepareKeyframesForSubmit(
+      job.productionPlan.scenes.length
+    );
+    if (!preparedKeyframes.ok) {
+      httpStatus = 400;
+      throw new Error(preparedKeyframes.message);
+    }
     const generateScenes = job.productionPlan.scenes.map(
-      (scene, index) => ({ index, prompt: scene.prompt })
+      (scene, index) => {
+        const entry = { index, prompt: scene.prompt };
+        if (preparedKeyframes.byScene[index]) {
+          entry.keyframes = preparedKeyframes.byScene[index];
+        }
+        return entry;
+      }
     );
     const overlongScene = generateScenes.find(
       (scene) =>
@@ -1321,8 +1686,28 @@ async function novaSyncJobFromServer(jobId) {
         updatedAt: data.updatedAt,
         productionPlan: data.plan || currentJob.productionPlan,
         scenes: mergedScenes,
+        // Keyframe UX (2 Dec 2026): keep the queue/progress fields
+        // the status body reports so the stage tracker shows real
+        // pipeline state and queue position.
+        queue: data.queue || null,
+        progress: data.progress || null,
+        downloadUrl: data.downloadUrl || currentJob.downloadUrl || null,
         error: data.error || null
       });
+
+      // Keyframe UX (2 Dec 2026): keep polling while the job is
+      // non-terminal so the stage tracker advances live; stop on
+      // any terminal status. Bounded to ~30 minutes of checks.
+      const terminal = ["completed", "succeeded", "failed", "cancelled", "expired"];
+      if (!terminal.includes(data.status)) {
+        novaJobPollCounts[jobId] = (novaJobPollCounts[jobId] || 0) + 1;
+        if (novaJobPollCounts[jobId] <= 90) {
+          setTimeout(() => novaSyncJobFromServer(jobId), 20000);
+        }
+      } else {
+        delete novaJobPollCounts[jobId];
+        if (data.downloadUrl) displayMotionVideo(data.downloadUrl);
+      }
 
       return true;
 
@@ -1350,6 +1735,8 @@ async function novaSyncJobFromServer(jobId) {
 
   return false;
 }
+
+const novaJobPollCounts = {};
 
 function novaScheduleJobRefresh(jobId) {
   setTimeout(() => {
@@ -9624,6 +10011,15 @@ function novaRenderJobs() {
         .map(scene => "Scene " + (scene.index + 1) + ": " + scene.status)
         .join(" · ");
       const when = new Date(job.createdAt).toLocaleString();
+      // Keyframe UX (2 Dec 2026): real pipeline stages + a clear
+      // per-scene retry action for failed scenes (/api/retry).
+      const retryButtons = (Array.isArray(job.scenes) ? job.scenes : [])
+        .filter(scene => scene.status === "failed" || scene.status === "timed-out")
+        .map(scene => `<button type="button" class="motion-retry-button" data-nova-click="novaRetryScene" data-nova-arg="${novaEscape(job.id)}" data-nova-arg2="${scene.index}">Retry Scene ${scene.index + 1}</button>`)
+        .join("");
+      const download = job.downloadUrl
+        ? `<br><a href="${novaEscape(job.downloadUrl)}">Download video</a>`
+        : "";
       return `<div class="motion-scene">
         <strong>${novaEscape(job.id)}</strong><br>
         Created: ${novaEscape(when)}<br>
@@ -9631,6 +10027,8 @@ function novaRenderJobs() {
         Scenes: ${novaEscape(sceneSummary)}<br>
         Character: ${novaEscape(job.characterRef ? job.characterRef.id : "none")}
         ${novaJobReferenceImageLine(job)}
+        ${novaJobStagesHtml(job)}
+        ${retryButtons}${download}
       </div>`;
     })
     .join("");
@@ -9872,9 +10270,13 @@ async function novaRefreshCapacity() {
     const data = await response.json();
     if (data.available && data.mode === "controlled-test") {
       badge.textContent = "● Controlled test — this is not public generation capacity";
+    } else if (data.available && data.reason === "personal-production") {
+      // Personal production is activated (1 Dec 2026): say exactly
+      // that — owner production capacity, not public capacity.
+      badge.textContent = "● Personal generation available — owner production, not public capacity";
     } else if (data.available) {
-      // A bare available:true without the controlled-test mode field
-      // is not a capacity claim this UI will repeat (Rev 3 §C-1.4).
+      // A bare available:true without a recognised mode/reason is
+      // not a capacity claim this UI will repeat (Rev 3 §C-1.4).
       badge.textContent = "● Temporarily unavailable";
     } else {
       badge.textContent = "● Temporarily unavailable — please try again in a few minutes";

@@ -23,7 +23,22 @@
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+
+// Test-isolation state-dir override (2 Dec 2026): NOVA_STATE_DIR is
+// honored ONLY when it resolves inside the OS temp directory, so a
+// test run can redirect state writes to a temp root while production
+// (env unset, or set to anything outside tmp) keeps the real path.
+export function novaStateDir() {
+  const override = process.env.NOVA_STATE_DIR;
+  if (override) {
+    const resolved = resolve(override);
+    const tmp = resolve(tmpdir());
+    if (resolved === tmp || resolved.startsWith(tmp + sep)) return resolved;
+  }
+  return '/var/lib/nova-api';
+}
 
 // Single shared module (Rev 4.8, chunk-11 review): this is the ONLY counter
 // implementation. All three call sites consume it and nothing else validates
@@ -57,7 +72,7 @@ import { resolve } from 'node:path';
 // exactly-one RESULT line can never be broken by a multi-line filesystem
 // message.
 
-export const COUNTER_PATH = '/var/lib/nova-api/startup-attempts';
+export const COUNTER_PATH = `${novaStateDir()}/startup-attempts`;
 export const WINDOW_MS = 300_000;
 export const LIMIT = 5;
 // A future windowStart more than this far ahead is impossible from a trusted
