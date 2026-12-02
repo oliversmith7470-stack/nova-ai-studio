@@ -4604,7 +4604,11 @@ async function handleGenerate(request, env) {
 async function handleRetry(request, env) {
   const headers = corsHeaders(
     request,
-    "Content-Type, X-NOVA-JOB-TOKEN, X-NOVA-TEST-KEY",
+    // X-NOVA-OWNER-TOKEN is allowed so the page can carry the
+    // owner's token on a personal job's retry (2 Dec 2026
+    // personal-generate wiring). The retry still authenticates
+    // by job token; the header is not read here.
+    "Content-Type, X-NOVA-JOB-TOKEN, X-NOVA-TEST-KEY, X-NOVA-OWNER-TOKEN",
     "POST, OPTIONS"
   );
   const respond = (status, data, extra) =>

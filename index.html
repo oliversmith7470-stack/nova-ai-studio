@@ -1630,9 +1630,19 @@
           </button>
 
           <div id="motionKeyframePanel" class="motion-keyframe-panel">
-            <label class="motion-label" for="motionOwnerToken">Owner token (only needed to attach keyframe images)</label>
-            <input class="motion-input" id="motionOwnerToken" type="password" autocomplete="off" placeholder="Paste your owner token to stage keyframes" data-nova-change="novaKeyframeTokenChanged">
-            <p class="motion-note">Kept in this browser tab only (session storage) — never saved to disk, never sent anywhere except NOVA's own keyframe staging. Keyframe controls appear on each scene card in your plan below.</p>
+            <label class="motion-label" for="motionOwnerToken">Owner token (personal generation + keyframe images)</label>
+            <input class="motion-input" id="motionOwnerToken" type="password" autocomplete="off" placeholder="Paste your owner token for personal generation" data-nova-change="novaKeyframeTokenChanged">
+            <p class="motion-note">Kept in this browser tab only (session storage) — never saved to disk, never sent anywhere except NOVA's own generation and keyframe staging. With your token, generation runs as your personal owner generation; without it, generation uses the public path. Keyframe controls appear on each scene card in your plan below.</p>
+            <label class="motion-label" for="motionPurpose">Personal generation purpose (owner only)</label>
+            <select class="motion-input" id="motionPurpose" data-nova-change="novaPurposeChanged">
+              <option value="">Choose a purpose</option>
+              <option value="test">Test</option>
+              <option value="proof">Proof</option>
+              <option value="benchmark">Benchmark</option>
+              <option value="experiment">Experiment</option>
+              <option value="own-non-monetised-film">My own non-monetised film</option>
+            </select>
+            <p class="motion-note">Required with your owner token: personal generation runs only for an explicitly chosen non-commercial purpose — your selection is the confirmation, and it is never chosen for you. Kept in this browser tab only (session storage).</p>
           </div>
 
           <div id="motionSubmitSummary" class="motion-submit-summary" aria-live="polite"></div>

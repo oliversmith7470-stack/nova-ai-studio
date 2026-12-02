@@ -672,6 +672,65 @@ function novaKeyframeTokenChanged() {
   novaStagePendingKeyframes().then(() => novaUpdateSubmitSummary());
 }
 
+/* Personal-generate wiring (2 Dec 2026): with an owner token
+   present, generation is personal — the request carries the
+   owner-token header, audience "personal" and an explicitly
+   chosen non-commercial purpose, which is what lets the Worker
+   bypass the public controlled-test gate. The five purposes
+   mirror gpu-cloud/src/api-server/non-commercial-purposes.js
+   (the Worker's single source of truth). There is no default
+   (Rev 4.8): the owner's selection is the deliberate
+   non-commercial confirmation, so a token with no chosen
+   purpose is refused before any request is sent. */
+const NOVA_PURPOSE_KEY = "nova-purpose-session";
+const NOVA_PERSONAL_PURPOSES = [
+  "test",
+  "proof",
+  "benchmark",
+  "experiment",
+  "own-non-monetised-film"
+];
+const NOVA_PURPOSE_LABELS = {
+  "test": "Test",
+  "proof": "Proof",
+  "benchmark": "Benchmark",
+  "experiment": "Experiment",
+  "own-non-monetised-film": "My own non-monetised film"
+};
+
+function novaPurpose() {
+  const select = document.getElementById("motionPurpose");
+  const chosen = select ? select.value : "";
+  if (NOVA_PERSONAL_PURPOSES.includes(chosen)) return chosen;
+  try {
+    const stored = sessionStorage.getItem(NOVA_PURPOSE_KEY) || "";
+    if (NOVA_PERSONAL_PURPOSES.includes(stored)) {
+      // Restore the visible choice so the panel shows the
+      // purpose that will be submitted.
+      if (select) select.value = stored;
+      return stored;
+    }
+  } catch (error) {
+    // Session storage unavailable: only the visible choice counts.
+  }
+  return "";
+}
+
+function novaPurposeChanged() {
+  const select = document.getElementById("motionPurpose");
+  const purpose = select ? select.value : "";
+  try {
+    if (NOVA_PERSONAL_PURPOSES.includes(purpose)) {
+      sessionStorage.setItem(NOVA_PURPOSE_KEY, purpose);
+    } else {
+      sessionStorage.removeItem(NOVA_PURPOSE_KEY);
+    }
+  } catch (error) {
+    // Session storage unavailable: the visible choice still works.
+  }
+  novaUpdateSubmitSummary();
+}
+
 function novaKeyframeSlot(sceneIndex, role) {
   const entry = novaSceneKeyframes[sceneIndex];
   return entry ? entry[role] || null : null;
@@ -888,10 +947,16 @@ function novaUpdateSubmitSummary() {
     if (last) parts.push("last frame: " + last.name + (last.sha256 ? " (staged)" : " (not staged)"));
     return `<li>Scene ${i + 1}: ${parts.length ? novaEscape(parts.join(" · ")) : "no keyframes"}</li>`;
   }).join("");
+  const ownerToken = novaKeyframeToken();
+  const purpose = ownerToken ? novaPurpose() : "";
+  const personalLine = ownerToken
+    ? `<p class="motion-note">Personal generation (owner token): purpose — ${purpose ? novaEscape(NOVA_PURPOSE_LABELS[purpose]) : "not chosen yet (required before generating)"}.</p>`
+    : "";
   el.dataset.visible = "1";
   el.innerHTML = `<strong>Ready to generate</strong>
     <p>${scenes.length} scene${scenes.length === 1 ? "" : "s"} · LTX-Video 2B · 121 frames · 1024×576 · 24 fps per scene</p>
     <ul>${lines}</ul>
+    ${personalLine}
     <p class="motion-note">Output is generated at 1024×576 (576p), not native 1080p.</p>`;
 }
 
@@ -933,12 +998,20 @@ async function novaRetryScene(jobId, sceneIndexArg) {
   const job = novaGetJob(jobId);
   if (!job || !job.accessToken || !Number.isInteger(sceneIndex)) return;
   try {
+    const retryHeaders = {
+      "Content-Type": "application/json",
+      "X-NOVA-JOB-TOKEN": job.accessToken
+    };
+    // A personal job's retry carries the owner token too, so the
+    // retry is unambiguously the owner's (the Worker still
+    // authenticates the retry by job token; the job record
+    // already fixes the job's audience server-side, so a retry
+    // can never turn a personal job into a public one).
+    const ownerToken = novaKeyframeToken();
+    if (ownerToken) retryHeaders["X-NOVA-OWNER-TOKEN"] = ownerToken;
     const response = await fetch("/api/retry", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-NOVA-JOB-TOKEN": job.accessToken
-      },
+      headers: retryHeaders,
       body: JSON.stringify({ jobId, sceneIndex })
     });
     const result = await response.json().catch(() => ({}));
@@ -1357,23 +1430,51 @@ async function generateMotionVideo() {
         "Please shorten your video description and try again."
       );
     }
+    // Personal-generate wiring (2 Dec 2026): with an owner token
+    // present the request is personal — owner-token header,
+    // audience "personal" and the explicitly chosen
+    // non-commercial purpose — which is what lets the Worker
+    // bypass the public controlled-test gate. Without a token
+    // the request is exactly the public payload as before (no
+    // audience field at all). A token with no chosen purpose is
+    // refused here, before any request: the purpose selection
+    // is the owner's deliberate non-commercial confirmation and
+    // is never defaulted.
+    const ownerToken = novaKeyframeToken();
+    let purpose = "";
+    if (ownerToken) {
+      purpose = novaPurpose();
+      if (!purpose) {
+        httpStatus = 400;
+        throw new Error(
+          "Choose a personal generation purpose (owner only) before generating — personal generation runs only for an explicitly chosen non-commercial purpose."
+        );
+      }
+    }
+    const generateHeaders = {
+      "Content-Type": "application/json",
+      "X-NOVA-JOB-TOKEN": job.accessToken
+    };
+    const generateBody = {
+      jobId: job.id,
+      mode: "plan",
+      scenes: generateScenes,
+      model: "ltx-video-2b",
+      frames: 121,
+      resolution: "1024x576",
+      fps: 24
+    };
+    if (ownerToken) {
+      generateHeaders["X-NOVA-OWNER-TOKEN"] = ownerToken;
+      generateBody.audience = "personal";
+      generateBody.nonCommercialPurpose = purpose;
+    }
     const response = await fetch(
       "/api/generate",
       {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-NOVA-JOB-TOKEN": job.accessToken
-        },
-        body: JSON.stringify({
-          jobId: job.id,
-          mode: "plan",
-          scenes: generateScenes,
-          model: "ltx-video-2b",
-          frames: 121,
-          resolution: "1024x576",
-          fps: 24
-        })
+        headers: generateHeaders,
+        body: JSON.stringify(generateBody)
       }
     );
 
@@ -1387,6 +1488,15 @@ async function generateMotionVideo() {
     // — no job record is created and there is no "unavailable" job to
     // keep. The message is surfaced to the user as the failure.
     if (!response.ok) {
+      // A 401 on a personal request means the owner token was
+      // refused (the job token was minted by this page moments
+      // ago and cannot be the stale one). Name the real fix
+      // instead of echoing the generic server message.
+      if (response.status === 401 && ownerToken) {
+        throw new Error(
+          "Your owner token was not accepted — check you pasted the current token from your password manager."
+        );
+      }
       throw new Error(
         result.message || "The production request was not accepted."
       );
