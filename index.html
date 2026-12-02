@@ -1352,7 +1352,7 @@
 
     <p class="nav-label">LIBRARY</p>
 
-    <button class="nav-item" data-nova-click="showNotice" data-nova-arg="My Creations">
+    <button class="nav-item" data-nova-click="novaOpenCreations">
       <span class="nav-icon">▣</span> My Creations
     </button>
 
@@ -1471,12 +1471,12 @@
           </button>
         </article>
 
-        <article class="tool-card" data-name="assistant">
-          <div class="tool-icon">🤖</div>
-          <h3>AI Creative Assistant</h3>
-          <p>Get assistance with brainstorming, planning and creative workflows.</p>
-          <button class="tool-button" data-nova-click="openTool" data-nova-arg="AI Creative Assistant">
-            Explore Tool →
+        <article class="tool-card" data-name="planner">
+          <div class="tool-icon">🧭</div>
+          <h3>Cinematic Scene Planner</h3>
+          <p>Turn an idea into a cinematic scene plan — shots, camera movement and keyframes — then generate it in the Motion Studio.</p>
+          <button class="tool-button" data-nova-click="openMotionStudio">
+            Open Scene Planner →
           </button>
         </article>
 
@@ -1494,21 +1494,22 @@
 
     <!-- MY CREATIONS -->
 
-    <section class="creations">
+    <section class="creations" id="myCreations">
 
       <div class="section-heading">
         <h2>My Creations</h2>
         <p>Recent projects</p>
       </div>
 
-      <div class="empty">
+      <div id="creationsList"></div>
+
+      <div class="empty" id="creationsEmpty">
         <div class="empty-icon">📂</div>
-        <h3>Your creative library is waiting</h3>
-        <p>
-          Your generated videos, images and other projects
-          will appear here when project storage is connected.
-        </p>
+        <h3>No creations yet</h3>
+        <p>Build a scene plan above to make your first video.</p>
       </div>
+
+      <p id="creationsStatus" class="motion-note" aria-live="polite"></p>
 
     </section>
 

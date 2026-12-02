@@ -1647,6 +1647,7 @@ function novaSaveJob(job) {
   }
   novaSaveJobs(jobs);
   novaRenderJobs();
+  novaRenderCreations();
   return job;
 }
 
@@ -10368,6 +10369,148 @@ function novaRenderJobs() {
     .join("");
 }
 
+/* ---------- My Creations (landing page, 2 Dec 2026) ----------
+   The landing-page library reads the same local job records as
+   the Motion Studio (localStorage "nova-motion-jobs"; the job
+   records also exist server-side in D1). Preview opens the
+   Motion Studio, where the player lives; Download reuses the
+   token-header presigned-URL flow in place with its own status
+   line. Generated clips expire 24 hours after generation: a
+   completed job older than that (or one the server has just
+   answered 410 for) is shown expired instead of offering
+   buttons that would fail. */
+const NOVA_CREATIONS_LIMIT = 20;
+const NOVA_CLIP_TTL_MS = 24 * 60 * 60 * 1000;
+const novaExpiredJobIds = new Set();
+
+function novaJobReadyScenes(job) {
+  const ready = (Array.isArray(job.scenes) ? job.scenes : [])
+    .filter(scene => scene.videoUrl)
+    .map(scene => scene.index);
+  if (!ready.length && job.downloadUrl) {
+    ready.push(novaSceneIndexFromDownloadUrl(job.downloadUrl));
+  }
+  return ready;
+}
+
+function novaJobExpired(job, nowMs) {
+  if (novaExpiredJobIds.has(job.id)) return true;
+  if (!novaJobReadyScenes(job).length) return false;
+  const stamp = Date.parse(job.updatedAt || job.createdAt || "");
+  if (!Number.isFinite(stamp)) return false;
+  return (nowMs - stamp) > NOVA_CLIP_TTL_MS;
+}
+
+function novaShortJobId(id) {
+  const text = String(id || "");
+  return text.length > 18 ? text.slice(0, 13) + "…" + text.slice(-4) : text;
+}
+
+function novaRenderCreations() {
+  const list = document.getElementById("creationsList");
+  const empty = document.getElementById("creationsEmpty");
+  if (!list) return;
+
+  const jobs = novaLoadJobs().slice(0, NOVA_CREATIONS_LIMIT);
+
+  if (empty) {
+    empty.style.display = jobs.length ? "none" : "block";
+  }
+  if (!jobs.length) {
+    list.innerHTML = "";
+    return;
+  }
+
+  const nowMs = Date.now();
+  list.innerHTML = jobs
+    .map(job => {
+      const sceneCount = Array.isArray(job.scenes)
+        ? job.scenes.length
+        : (job.productionPlan && Array.isArray(job.productionPlan.scenes)
+            ? job.productionPlan.scenes.length
+            : 0);
+      const when = job.createdAt
+        ? new Date(job.createdAt).toLocaleString()
+        : "unknown time";
+      const expired = novaJobExpired(job, nowMs);
+      const ready = expired ? [] : novaJobReadyScenes(job);
+      const actions = ready
+        .map(sceneIndex =>
+          `<button type="button" class="motion-retry-button" data-nova-click="novaCreationsPreview" data-nova-arg="${novaEscape(job.id)}" data-nova-arg2="${sceneIndex}">Preview Scene ${sceneIndex + 1}</button>` +
+          `<button type="button" class="motion-retry-button" data-nova-click="novaCreationsDownload" data-nova-arg="${novaEscape(job.id)}" data-nova-arg2="${sceneIndex}">Download Scene ${sceneIndex + 1}</button>`
+        )
+        .join("");
+      const expiredNote = expired
+        ? `<p class="motion-note">Expired — generated clips are kept for 24 hours. Generate again in the Motion Studio to recreate this video.</p>`
+        : "";
+      const failedNote = !expired && job.status === "failed"
+        ? `<p class="motion-note">Generation failed${job.error ? ": " + novaEscape(job.error) : ""}. Open the Motion Studio to retry.</p>`
+        : "";
+      return `<div class="motion-scene">
+        <strong>${novaEscape(novaShortJobId(job.id))}</strong><br>
+        Created: ${novaEscape(when)}<br>
+        Status: ${novaEscape(expired ? "expired" : job.status)}<br>
+        Scenes: ${sceneCount}
+        ${expiredNote}${failedNote}
+        ${actions}
+      </div>`;
+    })
+    .join("");
+}
+
+function novaCreationsPreview(jobId, sceneIndexArg) {
+  openMotionStudio();
+  novaPreviewScene(jobId, sceneIndexArg);
+}
+
+async function novaCreationsDownload(jobId, sceneIndexArg) {
+  const sceneIndex = Number(sceneIndexArg);
+  const job = novaGetJob(jobId);
+  const status = document.getElementById("creationsStatus");
+  if (!job || !job.accessToken || !Number.isInteger(sceneIndex)) return;
+
+  const flightKey = jobId + ":" + sceneIndex;
+  if (novaDownloadsInFlight[flightKey]) return;
+  novaDownloadsInFlight[flightKey] = true;
+
+  if (status) {
+    status.textContent = "Preparing download for Scene " + (sceneIndex + 1) + "…";
+  }
+  try {
+    const url = await novaRequestSceneUrl(job, sceneIndex);
+    const link = document.createElement("a");
+    link.href = url;
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    if (status) {
+      status.textContent = "Download started for Scene " + (sceneIndex + 1) + ".";
+    }
+  } catch (error) {
+    if (status) {
+      status.textContent =
+        "Download failed: " + ((error && error.message) || "please try again.");
+    }
+    // A 410 means the clip expired after this list rendered:
+    // mark the job expired and re-render its honest state.
+    if (error && /expired/.test(error.message || "")) {
+      novaExpiredJobIds.add(jobId);
+      novaRenderCreations();
+    }
+  } finally {
+    delete novaDownloadsInFlight[flightKey];
+  }
+}
+
+function novaOpenCreations() {
+  novaRenderCreations();
+  const section = document.getElementById("myCreations");
+  if (section) section.scrollIntoView({ behavior: "smooth", block: "start" });
+  const sidebar = document.getElementById("sidebar");
+  if (sidebar) sidebar.classList.remove("open");
+}
+
   function toggleMenu() {
     document.getElementById("sidebar")
       .classList.toggle("open");
@@ -10389,7 +10532,7 @@ function novaRenderJobs() {
 
     notice.style.display = "block";
     notice.textContent =
-      tool + " is being prepared for integration. AI generation is not connected yet.";
+      tool + " is not available yet. NOVA's live generation tool is the Motion Studio — open the AI Video Generator above to create a video.";
 
     document.getElementById("sidebar")
       .classList.remove("open");
@@ -10528,6 +10671,7 @@ function novaRenderJobs() {
 
 // NOVA MOTION — Stage 3.3 startup restoration
 novaRenderJobs();
+novaRenderCreations();
 novaRestoreJobs();
 
 // ==========================================
