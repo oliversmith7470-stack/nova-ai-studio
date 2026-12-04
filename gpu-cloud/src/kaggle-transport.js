@@ -280,9 +280,16 @@ export class KaggleCliTransport {
 
   // Does this dataset exist? True when `datasets status` parses to a
   // known state (ready or processing). False ONLY on a verified
-  // negative (the CLI explicitly reports 404 / not found). Any other
-  // failure throws: the caller must not read it as "absent" and
-  // create a duplicate.
+  // negative: (a) the CLI explicitly reports 404 / not found, or
+  // (b) the CLI reports 403 Forbidden on GetDatasetStatus AND the
+  // dataset belongs to the authenticated user AND a `datasets list
+  // --mine` cross-check confirms the slug is absent from the owner's
+  // dataset list. Kaggle answers 403 (not 404) for a never-created
+  // dataset slug — the same existence-hiding shape as kernels — so
+  // the bare 403 is never treated as "does not exist" without that
+  // verification (proven live 4 Dec 2026: two keyframe jobs failed
+  // on this before the fix). Any other failure throws: the caller
+  // must not read it as "absent" and create a duplicate.
   async datasetExists(datasetId) {
     if (typeof datasetId !== 'string' || datasetId.length === 0) {
       throw new Error('KaggleCliTransport.datasetExists requires a dataset id');
@@ -293,8 +300,32 @@ export class KaggleCliTransport {
     } catch (err) {
       const out = String(err?.cliOutput ?? err?.message ?? '');
       if (/404|not\s*found/i.test(out)) return false;
+      if (/403|forbidden/i.test(out)) {
+        const owner = datasetId.split('/')[0];
+        const username = kaggleUsername({ env: this.env, home: this.home });
+        if (owner && username && owner === username) {
+          const refs = await this._listMineDatasetRefs();
+          return refs.includes(datasetId);
+        }
+      }
       throw err;
     }
+  }
+
+  async _listMineDatasetRefs() {
+    const output = await this._run([
+      'datasets', 'list', '--mine', '--format', 'json', '--page-size', '200',
+    ]);
+    let parsed;
+    try {
+      parsed = JSON.parse(output.trim());
+    } catch {
+      throw new Error('kaggle datasets list --mine returned unparseable output');
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error('kaggle datasets list --mine returned a non-array result');
+    }
+    return parsed.map((entry) => entry?.ref).filter((ref) => typeof ref === 'string');
   }
 
   // Create a private dataset from a local dir (must carry
