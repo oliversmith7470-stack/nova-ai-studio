@@ -234,6 +234,10 @@ test('buildLtxNotebook: a single job keyframe runs the single first-frame condit
   assert.ok(text.includes('test-owner/nova-kf-abcdef012345-s0'), 'dataset named');
   assert.ok(text.includes(`"first_sha256": "${sha}"`), 'source digest recorded in the report');
   assert.ok(text.includes('LAST = None'), 'no last frame hunted');
+  // Regression (4 Dec 2026): JSON.stringify(null) wrote a bare `null`
+  // into the Python cell and the kernel died with NameError.
+  assert.ok(text.includes('"last_sha256": None'), 'absent last digest is Python None');
+  assert.ok(!text.includes('"last_sha256": null'), 'no JSON null in Python code');
   assert.ok(!text.includes('last_frame.png'), 'no last-frame mount search');
   assert.ok(text.includes('single first-frame condition'));
   assert.ok(text.includes('frame_index=0'));

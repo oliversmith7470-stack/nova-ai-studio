@@ -363,7 +363,7 @@ export function buildLtxNotebook({ job, manifest, provider, offline = true } = {
         (jobKeyframes.hasLast
           ? `LAST = find_one("/kaggle/input/**/last_frame.png", "last keyframe")\n`
           : `LAST = None\n`) +
-        `REPORT["keyframes"] = {"first": FIRST, "last": LAST, "source": "job-dataset", "first_sha256": ${JSON.stringify(jobKeyframes.firstSha256)}, "last_sha256": ${JSON.stringify(jobKeyframes.lastSha256)}, "verified": "poller sha256-verified; size assert in generation cell"}\n`
+        `REPORT["keyframes"] = {"first": FIRST, "last": LAST, "source": "job-dataset", "first_sha256": ${JSON.stringify(jobKeyframes.firstSha256)}, "last_sha256": ${jobKeyframes.lastSha256 ? JSON.stringify(jobKeyframes.lastSha256) : 'None'}, "verified": "poller sha256-verified; size assert in generation cell"}\n`
       : `# --- Keyframes (private dataset mount) ---\n` +
         `# Per-job keyframes: the sha256 asserts from the Run 10 proof pair are\n` +
         `# NOT carried over (every job has its own keyframes). The 1024x576\n` +
