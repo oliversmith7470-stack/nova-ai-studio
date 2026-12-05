@@ -28,6 +28,11 @@ echo "$@" >> "$STUB_LOG"
 case "$1 $2" in
   "kernels push")
     if [ "$STUB_MODE" = "push-fail" ]; then echo "push failed: quota" >&2; exit 1; fi
+    if [ "$STUB_MODE" = "push-batch-full" ]; then
+      n=0; [ -f "$STUB_LOG.count" ] && n=$(cat "$STUB_LOG.count")
+      n=$((n + 1)); echo "$n" > "$STUB_LOG.count"
+      if [ "$n" -lt 2 ]; then echo "Kernel push error: Maximum batch GPU session count of 2 reached."; exit 0; fi
+    fi
     echo "Kernel successfully pushed to: test-owner/nova-gpu-cloud-nova-job-stub"
     exit 0
     ;;
@@ -155,6 +160,21 @@ test('push failure is an error, never a success', async (t) => {
   const { env } = await makeStub(t, 'push-fail');
   const transport = makeTransport(env);
   await assert.rejects(() => transport.push('/tmp/some-package'), /kaggle CLI failed/);
+});
+
+test('push retries while Kaggle batch GPU sessions are full (rc 0 + push error)', async (t) => {
+  const { env, logPath } = await makeStub(t, 'push-batch-full');
+  const sleeps = [];
+  const transport = makeTransport(env, {
+    pushRetryMs: 10_000,
+    pushRetryIntervalMs: 1_000,
+    sleepImpl: async (ms) => { sleeps.push(ms); },
+  });
+  const out = await transport.push('/tmp/some-package');
+  assert.deepEqual(out, { ok: true, kernelId: 'test-owner/nova-gpu-cloud-nova-job-stub' });
+  assert.deepEqual(sleeps, [1_000]);
+  const log = await readFile(logPath, 'utf8');
+  assert.equal(log.split('kernels push').length - 1, 2);
 });
 
 test('status maps the KernelWorkerStatus enum (complete / error / unparseable)', async (t) => {

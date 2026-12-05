@@ -110,6 +110,9 @@ export class KaggleCliTransport {
     outputRoot = path.join(os.tmpdir(), 'nova-kaggle-output'),
     kernelTimeoutSeconds = 43200,
     commandTimeoutMs = 120_000,
+    pushRetryMs = 30 * 60_000,
+    pushRetryIntervalMs = 60_000,
+    sleepImpl = null,
   } = {}) {
     if (!kaggleCredentialPresent({ env, home })) {
       throw new Error(
@@ -123,6 +126,9 @@ export class KaggleCliTransport {
     this.outputRoot = outputRoot;
     this.kernelTimeoutSeconds = kernelTimeoutSeconds;
     this.commandTimeoutMs = commandTimeoutMs;
+    this.pushRetryMs = pushRetryMs;
+    this.pushRetryIntervalMs = pushRetryIntervalMs;
+    this.sleepImpl = sleepImpl ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 
   async _run(args) {
@@ -151,21 +157,35 @@ export class KaggleCliTransport {
 
   // Push a job package dir as a GPU kernel. Returns { ok: true, kernelId }
   // or throws. The kernel id is parsed from the CLI's stdout.
+  //
+  // Kaggle caps concurrent batch GPU sessions (observed: 2). When the cap
+  // is full the CLI exits 0 and prints "Kernel push error: Maximum batch
+  // GPU session count of 2 reached." — a queue-full condition, not a job
+  // failure. Retry the push until a session slot frees (bounded by
+  // pushRetryMs) instead of failing the scene.
   async push(packageDir) {
     if (typeof packageDir !== 'string' || packageDir.length === 0) {
       throw new Error('KaggleCliTransport.push requires a package directory');
     }
-    const output = await this._run([
-      'kernels', 'push',
-      '-p', packageDir,
-      '--accelerator', 'NvidiaTeslaT4',
-      '-t', String(this.kernelTimeoutSeconds),
-    ]);
-    const match = output.match(KERNEL_SLUG_RE);
-    if (!match) {
+    const deadline = Date.now() + this.pushRetryMs;
+    for (;;) {
+      const output = await this._run([
+        'kernels', 'push',
+        '-p', packageDir,
+        '--accelerator', 'NvidiaTeslaT4',
+        '-t', String(this.kernelTimeoutSeconds),
+      ]);
+      const match = output.match(KERNEL_SLUG_RE);
+      if (match) {
+        return { ok: true, kernelId: match[1] };
+      }
+      if (/Maximum batch GPU session count/i.test(output)
+        && Date.now() + this.pushRetryIntervalMs <= deadline) {
+        await this.sleepImpl(this.pushRetryIntervalMs);
+        continue;
+      }
       throw new Error('kaggle kernels push succeeded but no kernel slug was found in its output');
     }
-    return { ok: true, kernelId: match[1] };
   }
 
   // Poll a kernel's status. Returns { state: 'running'|'complete'|'error',
