@@ -110,7 +110,7 @@ export class KaggleCliTransport {
     outputRoot = path.join(os.tmpdir(), 'nova-kaggle-output'),
     kernelTimeoutSeconds = 43200,
     commandTimeoutMs = 120_000,
-    pushRetryMs = 30 * 60_000,
+    pushRetryMs = 2 * 60 * 60_000,
     pushRetryIntervalMs = 60_000,
     sleepImpl = null,
   } = {}) {
