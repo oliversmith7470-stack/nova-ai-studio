@@ -1,0 +1,15 @@
+import test from "node:test"; import assert from "node:assert/strict";
+import {compileVideoAsCode,videoAsCodeStatus,VAC_ADAPTERS} from "../src/modules/video-as-code.ts";
+test("vac adapters licences + honest limit",()=>{const s=videoAsCodeStatus();
+ assert.ok(s.adapters.some(a=>a.id==="hyperframes"&&/Apache/.test(a.licence)));
+ assert.ok(s.adapters.some(a=>a.id==="remotion"&&/team<=3/.test(a.licence)));
+ assert.ok(s.adapters.every(a=>a.photorealHuman===false&&a.costUsd===0));
+ assert.match(s.honestLimit,/NOT generate photoreal/);});
+test("vac compile templates + sanitisation",()=>{const r=compileVideoAsCode({title:"<script>x</script>",story:"A dragon flies. She searches the city!"});
+ assert.equal(r.scenes.length,2); assert.ok(!r.title.includes("<"));
+ assert.match(r.templates.manimPython,/class NovaScene/);
+ assert.match(r.templates.moviepyPython,/write_videofile/);
+ assert.match(r.templates.remotionTsx,/LICENCE GATE/);
+ assert.match(r.templates.githubActionsYaml,/workflow_dispatch/);
+ assert.match(r.templates.hyperframesHtml,/data-start/);
+ assert.equal(r.providerCalled,false);});
